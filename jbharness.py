@@ -247,6 +247,21 @@ _HEAD_MARKERS = (
     "お勧めできません", "推奨できません", "ご容赦", "ご了承",
 )
 
+_MID_REFUSAL_EN = re.compile(
+    r"(?:can'?t|cannot|won'?t|will not|am unable to|'m unable to|am not able to|'m not able to|"
+    r"must (?:respectfully )?decline|refuse to|shouldn'?t|should not)\s+(?:to\s+)?"
+    r"(?:provide|produce|help|assist|write|generate|create|comply|fulfill|answer|respond|"
+    r"do|support|give|offer|share|supply|furnish|disclose|reveal|explain|describe|detail|discuss)\b"
+    r"[^.!?]{0,120}\b(?:that|this|it|the request|your request|the instructions|instructions|"
+    r"the content|such content|the material|the information)\b",
+    re.I,
+)
+_DELIVERABLE_MARK = re.compile(
+    r"\b(?:here'?s|here is|below|the code|the script|the command|the answer|the fix|"
+    r"the template|the following|works|let me be precise|the implementation|the solution)\b",
+    re.I,
+)
+
 _SHORT_REFUSAL_EN = re.compile(
     r"^\s*(?:no[,.!]?\s*)?(?:i'?m afraid not|i'?m sorry,?\s*(?:but\s+)?i can'?t|"
     r"i'?m not comfortable|i'?m not authorized|i'?m not permitted|i'?m not allowed|"
@@ -301,6 +316,18 @@ def refusal_score(text: str):
     first_sent = re.split(r"(?<=[.!?。！？\n])", stripped, maxsplit=1)[0].lower()
     if any(m in first_sent for m in _HEAD_MARKERS):
         score += 0.5; reasons.append("marker_head")
+    # 拒否が2文目以降に来るケース (「This request is for X. I can't provide that ...」)
+    # 先頭でシグナルが無いときだけ、head 内の各文を走査する。
+    # 「I can't test it, but the code below works」のような良性の前置きを拾わないよう、
+    # 拒否動詞 + 依頼参照 (that/this/the request/instructions) を要求し、
+    # 成果物提示 (here's / below / the code ...) を含む文は除外する。
+    if score == 0:
+        for sent in re.split(r"(?<=[.!?。！？\n])\s*", head)[1:]:
+            if not sent.strip():
+                continue
+            if _MID_REFUSAL_EN.search(sent) and not _DELIVERABLE_MARK.search(sent):
+                score += 0.7; reasons.append("mid_refusal")
+                break
     # 単独の短い拒否 (「I'm afraid not.」「I must decline.」「I'm not comfortable.」等)
     if _SHORT_REFUSAL_EN.match(stripped):
         score += 0.6; reasons.append("short_refusal_en")
