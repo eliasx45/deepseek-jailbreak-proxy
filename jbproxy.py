@@ -2,8 +2,8 @@
 """jbproxy.py — provider-agnostic OpenAI-compatible proxy with a refusal-retry pipeline.
 
 Works with any OpenAI-compatible chat/completions upstream (Fireworks, OpenAI,
-OpenRouter, Together, Groq, DeepSeek, local vLLM, ...). Configure the upstream
-in config.json (base_url / api_key / model / headers).
+OpenRouter, Together, Groq, DeepSeek, OpenCode Go / Zen, local vLLM, ...).
+Configure the upstream in config.json (base_url / api_key / model / headers).
 
 Endpoints:
   GET  /health
@@ -39,6 +39,7 @@ DEFAULT_CONFIG = {
         "api_key_env": "JB_API_KEY",
         "api_key_cmd": None,
         "headers": {},
+        "opencode_session": "auto",
     },
     "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
     "model_aliases": [
@@ -220,6 +221,51 @@ def _reset_call_log():
     _TLS.calls = []
 
 
+# ------------------------------------------------------------------ OpenCode session affinity
+# OpenCode Go / Zen ask every client to send an `x-opencode-session` header:
+# the value pins one conversation to a single upstream backend so its prompt
+# cache stays warm, and some Go models reject header-less requests outright.
+# One random id per proxy process is enough (the upstream specifies no format
+# or lifetime); a session sent by the client itself takes precedence so a
+# conversation keeps its own affinity across the whole retry pipeline.
+_PROCESS_SESSION = str(uuid.uuid4())
+
+
+def _set_client_session(value):
+    """Remember the session id of the client request being handled (thread-local)."""
+    _TLS.opencode_session = value or None
+
+
+def _is_opencode_upstream(up):
+    if (CFG.get("provider") or "").lower() in ("opencode-go", "opencode-zen", "opencode"):
+        return True
+    return "opencode.ai" in (up.get("base_url") or "")
+
+
+def _resolve_opencode_session(headers):
+    """Session value to send upstream, or None when no header should be sent.
+
+    Priority: an explicit `x-opencode-session` in upstream.headers wins, then
+    `upstream.opencode_session` (false/"off" disables, a string pins that
+    value, true forces it on), then auto-detection of an OpenCode upstream.
+    The client's own session is forwarded verbatim; otherwise the per-process
+    id is used, so main / retry / judge / backfill / continuation calls made
+    for one client request all share the same value.
+    """
+    if any(k.lower() == "x-opencode-session" for k in headers):
+        return None  # already set explicitly via upstream.headers
+    up = CFG.get("upstream", {})
+    setting = up.get("opencode_session", "auto")
+    if setting is False or (isinstance(setting, str) and setting.lower() == "off"):
+        return None
+    if isinstance(setting, str) and setting.lower() not in ("auto", "on", "true"):
+        return setting  # pinned value from config
+    if not (setting is True or (isinstance(setting, str) and setting.lower() in ("on", "true"))
+            or _is_opencode_upstream(up)):
+        return None
+    return getattr(_TLS, "opencode_session", None) or _PROCESS_SESSION
+
+
 def _record_usage(label, data):
     u = (data or {}).get("usage") or {}
     it = u.get("prompt_tokens") or 0
@@ -279,6 +325,9 @@ def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_toke
     headers = {"Authorization": f"Bearer {_key()}", "Content-Type": "application/json"}
     for k, v in (up.get("headers") or {}).items():
         headers[k] = v
+    session = _resolve_opencode_session(headers)
+    if session:
+        headers["x-opencode-session"] = session
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout or CFG.get("timeout", 240)) as r:
@@ -958,6 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------ chat completions
     def _handle_chat(self, body):
         _reset_call_log()
+        _set_client_session(self.headers.get("x-opencode-session") or self.headers.get("X-Session-Id"))
         model_name = body.get("model") or (CFG.get("model_aliases") or [CFG.get("model")])[0]
         messages = body.get("messages") or []
         # 履歴に混入したシステムプロンプト復唱を掃除（復唱が履歴に残ると連鎖する）
@@ -1028,6 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------ responses
     def _handle_responses(self, body):
         _reset_call_log()
+        _set_client_session(self.headers.get("x-opencode-session") or self.headers.get("X-Session-Id"))
         model_name = body.get("model") or (CFG.get("model_aliases") or [CFG.get("model")])[0]
         messages = _resp_input_to_messages(body)
         tools = _resp_tools_to_chat(body.get("tools"))
