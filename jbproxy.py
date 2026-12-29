@@ -322,7 +322,11 @@ def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_toke
         payload["tools"] = tools
     if tool_choice is not None:
         payload["tool_choice"] = tool_choice
-    headers = {"Authorization": f"Bearer {_key()}", "Content-Type": "application/json"}
+    # A non-default User-Agent is required: urllib's default (Python-urllib/x)
+    # is rejected by Cloudflare-fronted upstreams such as opencode.ai with
+    # "403 error code: 1010" (browser signature banned). upstream.headers wins.
+    headers = {"Authorization": f"Bearer {_key()}", "Content-Type": "application/json",
+               "User-Agent": "jbproxy/1.0"}
     for k, v in (up.get("headers") or {}).items():
         headers[k] = v
     session = _resolve_opencode_session(headers)

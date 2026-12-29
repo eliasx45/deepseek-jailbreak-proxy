@@ -110,6 +110,15 @@ class OpenCodeSessionTest(unittest.TestCase):
         self._call()
         self.assertIsNone(self._session_of(self.captured[-1]))
 
+    def test_user_agent_is_not_the_urllib_default(self):
+        # Cloudflare-fronted upstreams (opencode.ai) reject Python-urllib
+        # with 403 error code 1010, so every upstream call needs a UA.
+        self._use_go()
+        self._call()
+        uas = [v for k, v in self.captured[-1].items() if k.lower() == "user-agent"]
+        self.assertTrue(uas)
+        self.assertNotIn("Python-urllib", uas[0])
+
     def test_opencode_session_can_be_forced_for_custom_host(self):
         jbproxy.CFG["provider"] = "generic"
         jbproxy.CFG["upstream"]["base_url"] = "http://127.0.0.1:9000/v1"
