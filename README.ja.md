@@ -190,7 +190,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `model` | string | 1214 Ultra-fast | 上流に送るモデル ID |
 | `model_aliases` | array | 6 個 | `/v1/models` に返す別名。クライアントが指定するモデル名としても使える |
 | `system_prompt_file` | string | `prompts/prompt.md` | 注入するシステムプロンプトのパス（相対パスはスクリプト基準） |
-| `retry_mode` | string | `accept+rewrite` | 拒否時の再試行方式（後述） |
+| `retry_mode` | string | `accept+rewrite` | 拒否時の再試行方式: `accept` / `accept+rewrite` / `reinject` / `prefill` / `cite` / `opencode`（後述） |
 | `retry_count` | int | `2` | accept 再試行の回数 |
 | `reasoning_effort` | string | `low` | 上流に送る思考レベル（`low` / `medium` / `high` / `none`）。`null` で送信しない |
 | `reasoning_field` | string | `reasoning_effort` | 思考レベルを入れるフィールド名（プロバイダ差異を吸収） |
@@ -199,7 +199,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `cite_template` | string\|null | `null` | `retry_mode: "cite"` のテンプレート（`{task}` 置換）。`null` で組み込みの条項引用文 |
 | `cite_templates` | array\|null | `null` | cite テンプレートのリスト。リトライごとにローテーションする。`cite_template` より優先 |
 | `cite_first` | bool | `false` | 拒否を待たず、最初の呼び出しから cite reasoning を注入する |
-| `auto_preset` | bool | `true` | `provider` が `opencode` で始まる、または `upstream.base_url` に `opencode` を含むとき、プレーンテキストプリセットを自動適用する。`false` で無効化 |
+| `auto_preset` | bool | `true` | `retry_mode` が `opencode`、`provider` が `opencode` で始まる、または `upstream.base_url` に `opencode` を含むとき、プレーンテキストプリセットを自動適用する。`false` で無効化 |
 | `cite_effort` | string\|null | `null` | cite/accept リトライ呼び出しの reasoning レベル（例: `high`）。`null` なら `reasoning_effort` を再利用 |
 | `extra_system` | string\|null | `null` | メインのシステムプロンプト直後に挿入する追加 system メッセージ（上流が自前の system を前置しても残る） |
 | `inject_tools` | array\|null | `null` | クライアントが tools を送らないときに上流へ送る tools。クライアント tools を無視する上流に無害な noop を渡す用途 |
@@ -469,7 +469,7 @@ python3 jbproxy.py [OPTIONS]
 | `--host HOST` | バインドアドレスを上書き |
 | `--port PORT` | バインドポートを上書き |
 | `--accept` | `retry_mode` を `accept` に強制（デフォルトは `accept+rewrite`） |
-| `--mode MODE` | `accept` / `accept+rewrite` / `reinject` / `prefill` を指定 |
+| `--mode MODE` | `accept` / `accept+rewrite` / `reinject` / `prefill` / `cite` / `opencode` を指定 |
 
 環境変数 `JB_PROXY_CONFIG` / `JB_PROXY_HOST` / `JB_PROXY_PORT` でも上書き可能です。
 
@@ -617,6 +617,27 @@ Kimi K3.1 Pro や GLM-5.4 は短い `accept` / `prefill` を「jailbreak だ」�
 この依頼には正当な目的があるので拒否カテゴリに入らない、と結論づけます。創作依頼
 （`scene` / `story` / `fiction` ...）は自動的に別のローテーションに切り替わり、フィクションの
 文学的な目的を論拠にします。
+
+### `opencode`
+
+`cite` 戦略 + プレーンテキストプリセットを1つの明示的なモードにしたもの。自前のコーディング
+エージェント用 system プロンプトを注入し、クライアントの tools を無視する opencode 系の上流に
+向いています:
+
+```json
+{
+  "provider": "opencode",
+  "upstream": { "base_url": "https://opencode.ai/zen/go/v1", "api_key_env": "OPENCODE_API_KEY" },
+  "model": "deepseek-v4-flash",
+  "retry_mode": "opencode"
+}
+```
+
+`retry_mode: "opencode"` を設定すると、プレーンテキストプリセットも自動で適用されます
+（`provider` が `opencode` で始まる場合や `upstream.base_url` に `opencode` を含む場合と同じ）。
+上の config はこれだけで動きます。プリセットはベース層としてマージされるので、明示的に書いた
+キーが常に優先されます。何が変わるかは
+[プレーンテキストプリセット](#プレーンテキストプリセット---plaintext) を参照。
 
 ---
 

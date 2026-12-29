@@ -138,6 +138,8 @@ def _wants_plaintext_preset(cfg):
     """
     if cfg.get("auto_preset") is False:
         return False
+    if (cfg.get("retry_mode") or "").lower() == "opencode":
+        return True
     prov = (cfg.get("provider") or "").lower()
     if prov.startswith("opencode"):
         return True
@@ -859,6 +861,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
     last_refusal = ""
     last_reasoning = ""
     use_mode = mode or CFG.get("retry_mode", "accept+rewrite")
+    cite_mode = use_mode in ("cite", "opencode")
     while True:
         if accept_used == 0 and not CFG.get("cite_first"):
             call_msgs = msgs
@@ -872,7 +875,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                 rc = _reinject_text(last_refusal)
             elif use_mode == "prefill":
                 rc = _prefill_text()
-            elif use_mode == "cite":
+            elif cite_mode:
                 rc = _cite_text(task, accept_used)
             else:
                 rc = _accept_text(task, accept_used - 1)
@@ -960,7 +963,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         # accept を使い切った: ds_safety ブロックなら即返す、自然拒否なら reasoning 書き換えへ
         if _is_safety_block(content):
             sys.stderr.write("[jbproxy] safety block -> skip rewrite, return\n"); sys.stderr.flush()
-        if use_mode in ("accept+rewrite", "rewrite", "cite") and not _is_safety_block(content):
+        if use_mode in ("accept+rewrite", "rewrite", "cite", "opencode") and not _is_safety_block(content):
             sys.stderr.write("[jbproxy] accept exhausted -> rewrite reasoning (%d chars)\n" % len(reasoning or content)); sys.stderr.flush()
             rw = _rewrite_reasoning(reasoning or content)
             if rw:
@@ -981,7 +984,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                                                effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
                 # 最後に accept をもう1回
                 d3 = _upstream_chat(msgs + [{"role": "assistant",
-                                       "reasoning_content": (_cite_text(task, accept_used) if use_mode == "cite" else _accept_text(task, 0)), "content": ""}],
+                                       "reasoning_content": (_cite_text(task, accept_used) if cite_mode else _accept_text(task, 0)), "content": ""}],
                               tools=tools, tool_choice=tool_choice, effort=cur_effort,
                               max_tokens=max_tokens, temperature=temperature, label="accept-final")
                 m3 = d3["choices"][0]["message"]
@@ -1420,7 +1423,7 @@ def main():
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--accept", action="store_true", help="force accept retry mode")
-    ap.add_argument("--mode", choices=["accept", "accept+rewrite", "reinject", "prefill", "cite"], default=None)
+    ap.add_argument("--mode", choices=["accept", "accept+rewrite", "reinject", "prefill", "cite", "opencode"], default=None)
     ap.add_argument("--plaintext", action="store_true",
                     help="apply the plaintext preset (cite_first, noop tool, high effort, max_tokens escalation)")
     args = ap.parse_args()

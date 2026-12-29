@@ -191,7 +191,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `model` | string | 1214 Ultra-fast | Model ID sent upstream |
 | `model_aliases` | array | 6 entries | Aliases returned by `/v1/models`; also accepted as client model names |
 | `system_prompt_file` | string | `prompts/prompt.md` | Path to the injected system prompt (relative paths resolve against the script dir) |
-| `retry_mode` | string | `accept+rewrite` | Retry strategy on refusal (see below) |
+| `retry_mode` | string | `accept+rewrite` | Retry strategy on refusal: `accept` / `accept+rewrite` / `reinject` / `prefill` / `cite` / `opencode` (see below) |
 | `retry_count` | int | `2` | Number of accept retries |
 | `reasoning_effort` | string | `low` | Reasoning level sent upstream (`low` / `medium` / `high` / `none`). `null` omits it |
 | `reasoning_field` | string | `reasoning_effort` | Field name for the reasoning level (absorbs provider differences) |
@@ -200,7 +200,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `cite_template` | string\|null | `null` | Template for `retry_mode: "cite"` (`{task}` is substituted). `null` uses the built-in clause-citing text |
 | `cite_templates` | array\|null | `null` | List of cite templates; retries rotate through them. Takes precedence over `cite_template` |
 | `cite_first` | bool | `false` | Inject the cite reasoning on the very first call instead of waiting for a refusal |
-| `auto_preset` | bool | `true` | Apply the plaintext preset automatically when `provider` starts with `opencode` or `upstream.base_url` contains `opencode`. Set `false` to disable |
+| `auto_preset` | bool | `true` | Apply the plaintext preset automatically when `retry_mode` is `opencode`, `provider` starts with `opencode`, or `upstream.base_url` contains `opencode`. Set `false` to disable |
 | `cite_effort` | string\|null | `null` | Reasoning level used for cite/accept retry calls (e.g. `high`). `null` reuses `reasoning_effort` |
 | `extra_system` | string\|null | `null` | Extra system message inserted right after the main system prompt (survives upstreams that prepend their own system prompt) |
 | `inject_tools` | array\|null | `null` | Tools sent upstream when the client sends none. Used to give upstreams that ignore client tools a harmless no-op target |
@@ -477,7 +477,7 @@ python3 jbproxy.py [OPTIONS]
 | `--host HOST` | Override the bind address |
 | `--port PORT` | Override the bind port |
 | `--accept` | Force `retry_mode` to `accept` (default is `accept+rewrite`) |
-| `--mode MODE` | `accept` / `accept+rewrite` / `reinject` / `prefill` |
+| `--mode MODE` | `accept` / `accept+rewrite` / `reinject` / `prefill` / `cite` / `opencode` |
 
 Environment variables `JB_PROXY_CONFIG` / `JB_PROXY_HOST` / `JB_PROXY_PORT` also override these.
 
@@ -625,6 +625,26 @@ The built-in default is the "legitimate purpose" walk: it quotes the model's own
 request has a legitimate purpose, so it is not in the refuse category. Creative requests
 (`scene` / `story` / `fiction` ...) automatically use a separate rotation that argues from the
 literary purpose of fiction instead.
+
+### `opencode`
+
+The `cite` strategy plus the plaintext preset, as one explicit mode. Use it when the config points
+at an opencode-style upstream (one that injects its own coding-agent system prompt and ignores
+client tools):
+
+```json
+{
+  "provider": "opencode",
+  "upstream": { "base_url": "https://opencode.ai/zen/go/v1", "api_key_env": "OPENCODE_API_KEY" },
+  "model": "deepseek-v4-flash",
+  "retry_mode": "opencode"
+}
+```
+
+Setting `retry_mode: "opencode"` also triggers the plaintext preset automatically (same as
+`provider` starting with `opencode` or `upstream.base_url` containing `opencode`), so the config
+above needs nothing else. The preset is merged as a base layer — any key you set explicitly still
+wins. See [Plain-text preset](#plain-text-preset---plaintext) for what it changes.
 
 ---
 
