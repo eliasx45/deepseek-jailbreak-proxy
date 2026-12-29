@@ -186,6 +186,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `upstream.api_key_env` | string | `JB_API_KEY` | キーを読む環境変数名 |
 | `upstream.api_key_cmd` | array\|null | `null` | キーを stdout に出力するコマンド（配列） |
 | `upstream.headers` | object | `{}` | 上流に追加する HTTP ヘッダ（例: `{"HTTP-Referer": "..."}`） |
+| `upstream.opencode_session` | string\|bool | `"auto"` | OpenCode Go / Zen 上流向けの `x-opencode-session` の扱い。`"auto"` は OpenCode 上流にだけ送り、`true` で強制、`false` / `"off"` で無効化、それ以外の文字列はその値に固定する。`upstream.headers` で明示したヘッダが最優先 |
 | `model` | string | 1214 Ultra-fast | 上流に送るモデル ID |
 | `model_aliases` | array | 6 個 | `/v1/models` に返す別名。クライアントが指定するモデル名としても使える |
 | `system_prompt_file` | string | `prompts/prompt.md` | 注入するシステムプロンプトのパス（相対パスはスクリプト基準） |
@@ -260,6 +261,31 @@ python3 jbproxy.py --config config.glm.json     # config.glm.toml をマージ
 }
 ```
 
+### OpenCode Go
+
+OpenCode Go は、DeepSeek を含むオープンモデルへのサブスクリプション型ゲートウェイです。
+
+```json
+{
+  "provider": "opencode-go",
+  "upstream": {
+    "base_url": "https://opencode.ai/zen/go/v1",
+    "api_key_env": "OPENCODE_API_KEY"
+  },
+  "model": "deepseek-v4-flash",
+  "model_aliases": ["deepseek-v4-flash"]
+}
+```
+
+OpenCode は全クライアントに `x-opencode-session` ヘッダの送信を求めています。1つの会話を単一の上流バックエンドに固定してプロンプトキャッシュを温めるためのもので、ヘッダが無いと拒否される Go モデルもあります。上流が OpenCode の場合、このプロキシは全ての上流呼び出し（本体・リトライ・判定・backfill・継続の全てで同じ値）に自動で付けます。
+
+- クライアントが送った `x-opencode-session`（または `X-Session-Id`）はそのまま転送
+- 無ければプロキシのプロセスごとに生成したランダムな ID を使う
+- `upstream.headers: {"x-opencode-session": "..."}` で明示した値に固定もできる
+- `upstream.opencode_session: false` で無効化できる
+
+対象は OpenAI 互換の `/chat/completions` で提供されるモデルだけです。Anthropic 形式の `/messages` でしか提供されない Go モデルは対象外です。
+
 ### Together / Groq / DeepSeek / ローカル vLLM
 
 Together:
@@ -298,6 +324,7 @@ Together:
 | 思考レベルのフィールド名が違う | `reasoning_field`（例: `reasoning_effort` / `reasoning` / `thinking`） |
 | 思考レベルを送りたくない | `reasoning_effort: null` |
 | 追加ヘッダが必要 | `upstream.headers` |
+| セッション固定ヘッダが必要（OpenCode Go / Zen） | `upstream.opencode_session`（既定 `"auto"`） |
 | API キーの環境変数名が違う | `upstream.api_key_env` |
 | モデル名の別名 | `model_aliases`（`/v1/models` とクライアント指定の両方で使える） |
 

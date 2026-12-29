@@ -187,6 +187,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `upstream.api_key_env` | string | `JB_API_KEY` | Environment variable name to read the key from |
 | `upstream.api_key_cmd` | array\|null | `null` | Command (array) whose stdout is the key |
 | `upstream.headers` | object | `{}` | Extra HTTP headers for the upstream (e.g. `{"HTTP-Referer": "..."}`) |
+| `upstream.opencode_session` | string\|bool | `"auto"` | `x-opencode-session` handling for OpenCode Go / Zen upstreams: `"auto"` sends it only to OpenCode upstreams, `true` forces it on, `false` / `"off"` disables it, any other string pins that value. An explicit header in `upstream.headers` takes precedence |
 | `model` | string | 1214 Ultra-fast | Model ID sent upstream |
 | `model_aliases` | array | 6 entries | Aliases returned by `/v1/models`; also accepted as client model names |
 | `system_prompt_file` | string | `prompts/prompt.md` | Path to the injected system prompt (relative paths resolve against the script dir) |
@@ -261,6 +262,37 @@ python3 jbproxy.py --config config.glm.json     # merges config.glm.toml
 }
 ```
 
+### OpenCode Go
+
+OpenCode Go is a subscription gateway in front of open models, DeepSeek included:
+
+```json
+{
+  "provider": "opencode-go",
+  "upstream": {
+    "base_url": "https://opencode.ai/zen/go/v1",
+    "api_key_env": "OPENCODE_API_KEY"
+  },
+  "model": "deepseek-v4-flash",
+  "model_aliases": ["deepseek-v4-flash"]
+}
+```
+
+OpenCode asks every client to send an `x-opencode-session` header: it pins one
+conversation to a single upstream backend so its prompt cache stays warm, and
+some Go models reject requests without it. With an OpenCode upstream the proxy
+sends it automatically on every upstream call (main, retries, judge, backfill
+and continuations all share one value):
+
+- an `x-opencode-session` (or `X-Session-Id`) header sent by the client is forwarded verbatim,
+- otherwise a random id generated once per proxy process is used,
+- `upstream.headers: {"x-opencode-session": "..."}` pins an explicit value,
+- `upstream.opencode_session: false` turns the header off.
+
+Only models served over the OpenAI-compatible `/chat/completions` endpoint
+work through this proxy; Go models that are only exposed on the Anthropic
+`/messages` endpoint are out of scope.
+
 ### Together / Groq / DeepSeek / local vLLM
 
 Together:
@@ -299,6 +331,7 @@ Local vLLM:
 | Different field name for the reasoning level | `reasoning_field` (e.g. `reasoning_effort` / `reasoning` / `thinking`) |
 | Do not send a reasoning level | `reasoning_effort: null` |
 | Extra headers required | `upstream.headers` |
+| Session-affinity header required (OpenCode Go / Zen) | `upstream.opencode_session` (`"auto"` by default) |
 | Different API key env var | `upstream.api_key_env` |
 | Model name aliases | `model_aliases` (used by `/v1/models` and client model names) |
 
