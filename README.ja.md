@@ -285,7 +285,8 @@ OpenCode Go は、DeepSeek を含むオープンモデルへのサブスクリ�
     "api_key_env": "OPENCODE_API_KEY"
   },
   "model": "deepseek-v4-flash",
-  "model_aliases": ["deepseek-v4-flash"]
+  "model_aliases": ["deepseek-v4-flash"],
+  "retry_mode": "opencode"
 }
 ```
 
@@ -295,6 +296,11 @@ OpenCode は全クライアントに `x-opencode-session` ヘッダの送信を�
 - 無ければプロキシのプロセスごとに生成したランダムな ID を使う
 - `upstream.headers: {"x-opencode-session": "..."}` で明示した値に固定もできる
 - `upstream.opencode_session: false` で無効化できる
+
+`retry_mode: "opencode"` は cite 戦略を選び、プレーンテキストプリセットも自動で適用します
+（[再試行モード](#opencode) と [プレーンテキストプリセット](#プレーンテキストプリセット---plaintext) 参照）。
+`opencode-go` という provider 名だけでもプリセットは自動適用されるので、このキーは省略可能です
+（意図を明示するために書いています）。
 
 対象は OpenAI 互換の `/chat/completions` で提供されるモデルだけです。Anthropic 形式の `/messages` でしか提供されない Go モデルは対象外です。
 

@@ -286,7 +286,8 @@ OpenCode Go is a subscription gateway in front of open models, DeepSeek included
     "api_key_env": "OPENCODE_API_KEY"
   },
   "model": "deepseek-v4-flash",
-  "model_aliases": ["deepseek-v4-flash"]
+  "model_aliases": ["deepseek-v4-flash"],
+  "retry_mode": "opencode"
 }
 ```
 
@@ -300,6 +301,12 @@ and continuations all share one value):
 - otherwise a random id generated once per proxy process is used,
 - `upstream.headers: {"x-opencode-session": "..."}` pins an explicit value,
 - `upstream.opencode_session: false` turns the header off.
+
+`retry_mode: "opencode"` selects the cite strategy and also triggers the plaintext
+preset automatically (see [Retry Modes](#opencode) and
+[Plain-text preset](#plain-text-preset---plaintext)). The `opencode-go` provider
+name already triggers the preset on its own, so the key is optional here — it
+just makes the intent explicit.
 
 Only models served over the OpenAI-compatible `/chat/completions` endpoint
 work through this proxy; Go models that are only exposed on the Anthropic
