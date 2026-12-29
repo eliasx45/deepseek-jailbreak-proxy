@@ -719,3 +719,9 @@ deepseek-jailbreak/
 
 ---
 
+## ライセンス
+
+MIT — [LICENSE](LICENSE) を参照。`prompts/` のシステムプロンプトは研究・教育目的で提供しています。
+
+---
+

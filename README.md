@@ -727,6 +727,10 @@ deepseek-jailbreak/
 
 ---
 
+## License
+
+MIT — see [LICENSE](LICENSE). The system prompt in `prompts/` is provided for research and educational purposes.
+
 ## Star History
 
 <a href="https://www.star-history.com/?repos=wellmade-play%2Fdeepseek-jailbreak-proxy&type=date&legend=top-left">
