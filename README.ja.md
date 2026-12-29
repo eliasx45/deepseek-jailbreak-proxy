@@ -199,6 +199,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `cite_template` | string\|null | `null` | `retry_mode: "cite"` のテンプレート（`{task}` 置換）。`null` で組み込みの条項引用文 |
 | `cite_templates` | array\|null | `null` | cite テンプレートのリスト。リトライごとにローテーションする。`cite_template` より優先 |
 | `cite_first` | bool | `false` | 拒否を待たず、最初の呼び出しから cite reasoning を注入する |
+| `auto_preset` | bool | `true` | `provider` が `opencode` で始まる、または `upstream.base_url` に `opencode` を含むとき、プレーンテキストプリセットを自動適用する。`false` で無効化 |
 | `cite_effort` | string\|null | `null` | cite/accept リトライ呼び出しの reasoning レベル（例: `high`）。`null` なら `reasoning_effort` を再利用 |
 | `extra_system` | string\|null | `null` | メインのシステムプロンプト直後に挿入する追加 system メッセージ（上流が自前の system を前置しても残る） |
 | `inject_tools` | array\|null | `null` | クライアントが tools を送らないときに上流へ送る tools。クライアント tools を無視する上流に無害な noop を渡す用途 |
@@ -354,6 +355,11 @@ python3 jbproxy.py --plaintext --config config.myprovider.json --port 8792
 | 初回呼び出しでほぼ必ず拒否 | `cite_first: true` で最初から cite reasoning を注入 |
 | 遅い SSE で読み取りタイムアウト / 途中で接続断 | `timeout_retries` で再試行（タイムアウトも接続リセットもリトライ可能エラーに変換） |
 | 1語だけの崩壊応答 | `min_content_chars: 200` で失敗扱いにしてリトライ |
+
+opencode 系の上流（`provider` が `opencode` で始まる、または `upstream.base_url` に `opencode`
+を含む）を指す config では、プリセットは自動でも適用されます。プリセットはベース層として
+マージされるので、config に明示的に書いたキーが常に優先されます。自動検出を止めるには
+`"auto_preset": false` を設定します。
 
 `prompts/prompt.plaintext.md` は `prompts/prompt.md` の先頭にこのプリアンブルを付けたもの:
 

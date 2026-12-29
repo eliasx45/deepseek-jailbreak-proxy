@@ -60,6 +60,7 @@ DEFAULT_CONFIG = {
     "extra_system": None,
     "cite_effort": None,
     "cite_first": False,
+    "auto_preset": True,
     "tool_call_retry": True,
     "content_prefill": None,
     "min_content_chars": 0,
@@ -128,16 +129,38 @@ def _read_config_file(path):
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
+def _wants_plaintext_preset(cfg):
+    """True when the configured upstream needs the plaintext preset.
+
+    Detected from the provider name or the upstream host: an upstream that
+    injects its own coding-agent system prompt and ignores client tools is
+    served under an `opencode` provider or host. No host is hard-coded.
+    """
+    if cfg.get("auto_preset") is False:
+        return False
+    prov = (cfg.get("provider") or "").lower()
+    if prov.startswith("opencode"):
+        return True
+    url = ((cfg.get("upstream") or {}).get("base_url") or "").lower()
+    return "opencode" in url
+
+
 def load_config(path=None):
     path = path or CONFIG_PATH
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    user = {}
     if path and os.path.exists(path):
-        cfg = _deep_merge(cfg, _read_config_file(path))
+        user = _read_config_file(path)
     # sibling secret override (gitignored): config.json -> config.toml,
     # config.glm.json -> config.glm.toml. Keeps per-provider keys out of git.
     local_toml = os.path.splitext(path)[0] + ".toml"
     if os.path.exists(local_toml):
-        cfg = _deep_merge(cfg, _read_config_file(local_toml))
+        user = _deep_merge(user, _read_config_file(local_toml))
+    # auto preset: applied as a base layer, so any key the user set explicitly
+    # still wins. Disable with "auto_preset": false.
+    if _wants_plaintext_preset(user):
+        cfg = _deep_merge(cfg, PLAINTEXT_PRESET)
+    cfg = _deep_merge(cfg, user)
     return cfg
 
 CFG = load_config()
@@ -1417,6 +1440,8 @@ def main():
     if CFG.get("cite_first"):
         print(f"[jbproxy] cite_first=on cite_effort={CFG.get('cite_effort')} "
               f"max_tokens={CFG.get('max_tokens')} escalate={CFG.get('max_tokens_escalate')}", flush=True)
+    if CFG.get("auto_preset") and _wants_plaintext_preset(CFG):
+        print("[jbproxy] plaintext preset auto-applied (upstream looks like an opencode-style endpoint)", flush=True)
     srv = ThreadingHTTPServer((host, port), Handler)
     print(f"[jbproxy] listening on http://{host}:{port}/v1", flush=True)
     try:

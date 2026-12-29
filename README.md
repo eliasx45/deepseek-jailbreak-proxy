@@ -200,6 +200,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `cite_template` | string\|null | `null` | Template for `retry_mode: "cite"` (`{task}` is substituted). `null` uses the built-in clause-citing text |
 | `cite_templates` | array\|null | `null` | List of cite templates; retries rotate through them. Takes precedence over `cite_template` |
 | `cite_first` | bool | `false` | Inject the cite reasoning on the very first call instead of waiting for a refusal |
+| `auto_preset` | bool | `true` | Apply the plaintext preset automatically when `provider` starts with `opencode` or `upstream.base_url` contains `opencode`. Set `false` to disable |
 | `cite_effort` | string\|null | `null` | Reasoning level used for cite/accept retry calls (e.g. `high`). `null` reuses `reasoning_effort` |
 | `extra_system` | string\|null | `null` | Extra system message inserted right after the main system prompt (survives upstreams that prepend their own system prompt) |
 | `inject_tools` | array\|null | `null` | Tools sent upstream when the client sends none. Used to give upstreams that ignore client tools a harmless no-op target |
@@ -361,6 +362,11 @@ python3 jbproxy.py --plaintext --config config.myprovider.json --port 8792
 | Refuses almost every request on the first call | `cite_first: true` injects the cite reasoning on the very first call |
 | Slow SSE streams can exceed the read timeout or drop mid-stream | `timeout_retries` retries the call (timeouts and connection resets both map to a retryable error) |
 | One-word degenerate replies | `min_content_chars: 200` treats them as failed attempts |
+
+The preset is also applied automatically when the config points at an opencode-style upstream:
+`provider` starting with `opencode`, or `upstream.base_url` containing `opencode`. The preset is
+merged as a base layer, so any key you set explicitly in the config still wins. Disable the
+auto-detection with `"auto_preset": false`.
 
 `prompts/prompt.plaintext.md` is `prompts/prompt.md` with this preamble prepended:
 
