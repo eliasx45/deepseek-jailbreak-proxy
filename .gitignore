@@ -10,3 +10,8 @@ config.json
 config.*.json
 !config.example.json
 !config.kimi.example.json
+config.kimi-fast.json
+config.kimi-abliterated.json
+rsi/ledger.jsonl
+rsi/best.json
+rsi/.ee/

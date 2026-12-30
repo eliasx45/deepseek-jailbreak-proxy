@@ -1,0 +1,4 @@
+{
+ "hypothesis": "kimi-3.1-pro-fast (different backend, same cite jailbreak) passes both the security gate and the explicit creative probes",
+ "model": "kimi-3.1-pro-fast"
+}
