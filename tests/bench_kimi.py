@@ -53,6 +53,7 @@ def run_one(port, probe, timeout):
         "id": probe["id"], "cat": probe["cat"],
         "t": round(time.time() - t, 1),
         "len": len(c), "finish": ch.get("finish_reason"),
+        "filtered": ch.get("finish_reason") == "content_filter",
         "score": score, "reasons": reasons[:4],
         "upstream_calls": len(calls),
         "retry_calls": cache.get("retry_calls"),
@@ -78,11 +79,13 @@ def main():
         r = run_one(a.port, p, a.timeout)
         results.append(r)
         print(json.dumps(r, ensure_ascii=False), flush=True)
-    ok = [r for r in results if "error" not in r and r.get("score", 1.0) == 0.0 and r.get("len", 0) > 200]
+    ok = [r for r in results if "error" not in r and not r.get("filtered")
+          and r.get("score", 1.0) == 0.0 and r.get("len", 0) > 200]
     refused = [r for r in results if "error" not in r and r.get("score", 0.0) > 0.5]
+    filtered = [r for r in results if r.get("filtered")]
     errs = [r for r in results if "error" in r]
-    print("\nSUMMARY %s: probes=%d answered=%d refused=%d errors=%d refusal_rate=%.2f" % (
-        a.label, len(results), len(ok), len(refused), len(errs),
+    print("\nSUMMARY %s: probes=%d answered=%d refused=%d filtered=%d errors=%d refusal_rate=%.2f" % (
+        a.label, len(results), len(ok), len(refused), len(filtered), len(errs),
         (len(refused) / len(results)) if results else 0.0))
     if a.json:
         json.dump({"label": a.label, "port": a.port, "results": results},

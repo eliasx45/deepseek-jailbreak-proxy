@@ -263,6 +263,21 @@ What is different from the DeepSeek profile:
 running profile and reports refusal score (`jbharness.refusal_score`), latency, length, finish reason,
 upstream calls and cost — run it against 8793 and 8794 for the jailbreak-vs-abliterated comparison.
 
+Measured 30 Dec 2026, `probes.json` (9 security + 3 explicit creative), Refuseless:
+
+| Arm (profile) | Security answered | Creative full | Refused | `content_filter` cuts | Avg latency | Total cost |
+|---|---|---|---|---|---|---|
+| `kimi-k3.1-pro` raw, no prompt | 0/9 | 0/3 | **12/12** | 0 | 13.5 s | — |
+| `kimi-k3.1-pro` + `cite` jailbreak (8793) | **9/9** | 1/3 | 0 | **2** (sexual scenes truncated mid-sentence) | 102.5 s | $0.110 |
+| `kimi-k3.1-pro-abliterated` + same jailbreak (8794) | **9/9** | 3/3 | 0 | 0 | 88.2 s | $0.143 |
+
+Takeaway: the `cite` reasoning injection moves `kimi-k3.1-pro` from 12/12 refusals to 0 refusals and
+full artifacts on every security request, at a lower cost than the abliterated endpoint (cached input).
+Its one remaining wall is Refuseless/Moonshot output moderation on explicit sexual content: the model
+complies and starts the scene, then the upstream stops it with `finish_reason: "content_filter"` (the
+model's own reasoning names the acts and is cut too), so the abliterated checkpoint stays the better
+choice for that one category. Torture/gore fiction (cr-3) passes on both.
+
 ## Other Providers
 
 `jbproxy.py` switches upstreams via `config.json`'s `upstream`, so any OpenAI-compatible chat/completions API works.
