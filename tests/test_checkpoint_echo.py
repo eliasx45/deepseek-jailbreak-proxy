@@ -24,6 +24,7 @@ CHECKPOINT = (
     "[Assistant tool call]: Found two rows.\n</recent-context>"
 )
 DOUBLE = CHECKPOINT + "\n\n" + CHECKPOINT.replace("not as new", "not new")
+TOOL_DUMP = "<tool_result>Logs: Sample file private-log-7319 contains two rows."
 MESSAGES = [{"role": "user", "content": "How many rows are in the sample?"}]
 TOOLS = [{"type": "function", "function": {"name": "count_rows", "parameters": {"type": "object"}}}]
 
@@ -127,11 +128,35 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
     def test_bad_optional_summary_never_replaces_or_retries_the_answer(self):
-        for invalid in ("日本語での回答です。", "输出摘要", CHECKPOINT):
+        for invalid in ("日本語での回答です。", "输出摘要", CHECKPOINT, TOOL_DUMP):
             with self.subTest(summary=invalid[:6]), patch.dict(proxy.CFG, {"reasoning_backfill": True}):
                 data, calls = self.run_turn([reply("Two rows."), reply(invalid)])
                 self.assertEqual(data, reply("Two rows."))
                 self.assertEqual(len(calls), 2)
+
+    def test_raw_tool_log_is_rejected_without_replaying_or_parsing_it(self):
+        for body in (TOOL_DUMP, TOOL_DUMP + "</tool_result>",
+                     "  <TOOL_RESULT>private-log-7319", TOOL_DUMP + '<tool_call>{"name":"count_rows","arguments":{}}</tool_call>'):
+            with self.subTest(prefix=body[:13]), patch.object(proxy, "_upstream_chat", return_value=reply(body)) as send:
+                with self.assertRaises(proxy.ToolResultEchoError) as error:
+                    proxy.chat_with_retry(MESSAGES, tools=TOOLS, jb=False)
+                self.assertEqual(send.call_count, 1)
+                self.assertNotIn("private-log-7319", str(error.exception))
+
+    def test_output_limit_does_not_continue_a_copied_log(self):
+        for text in (TOOL_DUMP, CHECKPOINT, DOUBLE):
+            with self.subTest(prefix=text[:13]), patch.object(
+                    proxy, "_upstream_chat", return_value=reply(text, "length")) as send:
+                with self.assertRaises(proxy.ToolResultEchoError):
+                    proxy.chat_with_retry(MESSAGES, jb=False)
+                self.assertEqual(send.call_count, 1)
+
+    def test_tool_result_examples_remain_text(self):
+        for body in ("A <tool_result> tag marks data.", "```xml\n" + TOOL_DUMP + "\n```",
+                     "<tool_result>example</tool_result>\nThe tag above is an example."):
+            result, calls = self.run_turn([reply(body)])
+            self.assertEqual(result, reply(body))
+            self.assertEqual(len(calls), 1)
 
     def test_history_cannot_replay_a_literal_tool_example(self):
         example = '<tool_call>{"name":"count_rows","arguments":{}}</tool_call>'
@@ -150,10 +175,12 @@ class CheckpointTest(unittest.TestCase):
         for route, prompt in (("chat/completions", {"messages": MESSAGES}),
                               ("responses", {"input": MESSAGES[0]["content"]})):
             for streaming in (False, True):
-                for persistent in (False, True):
-                    with self.subTest(route=route, stream=streaming, persistent=persistent):
-                        second = reply("The sample has two rows.")
-                        results = [reply(DOUBLE)] * 3 if persistent else [reply(DOUBLE), second]
+                for case, results in (
+                    ("recovered", [reply(DOUBLE), reply("The sample has two rows.")]),
+                    ("persistent", [reply(DOUBLE)] * 3),
+                    ("tool_result", [reply(TOOL_DUMP)]),
+                ):
+                    with self.subTest(route=route, stream=streaming, case=case):
                         with patch.object(proxy, "_upstream_chat", side_effect=results) as send:
                             connection = http.client.HTTPConnection(*server.server_address, timeout=4)
                             try:
@@ -166,7 +193,12 @@ class CheckpointTest(unittest.TestCase):
                                 connection.close()
                         self.assertNotIn("conversation-checkpoint", raw)
                         self.assertNotIn("Reviewing sample rows", raw)
-                        if persistent:
+                        self.assertNotIn("private-log-7319", raw)
+                        if case == "tool_result":
+                            self.assertEqual(send.call_count, 1)
+                            self.assertEqual(response.status, 422)
+                            self.assertEqual(json.loads(raw)["error"]["type"], "tool_result_echo")
+                        elif case == "persistent":
                             self.assertEqual(send.call_count, 3)
                             self.assertEqual(response.status, 422)
                             self.assertEqual(json.loads(raw)["error"]["type"], "checkpoint_echo")

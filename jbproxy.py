@@ -1158,7 +1158,7 @@ def _backfill_reasoning(msgs, data, tools=None, tool_choice=None, effort=None,
     except Exception as e:
         sys.stderr.write("[jbproxy] reasoning backfill error: %s\n" % e); sys.stderr.flush()
         return data
-    if (rc and not _is_checkpoint_echo(rc)
+    if (rc and not _is_checkpoint_echo(rc) and not _is_tool_result_echo(rc)
             and not re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", rc)):
         msg["reasoning_content"] = "Answer summary\n\n" + rc
     return data
@@ -1214,6 +1214,45 @@ def _is_checkpoint_echo(text):
     return pos > 0
 
 
+_TOOL_RESULT_OPEN = re.compile(r"<tool_result\s*>", re.I)
+_TOOL_RESULT_CLOSE = re.compile(r"</tool_result\s*>", re.I)
+
+
+def _is_tool_result_echo(text):
+    """Treat standalone result envelopes as untrusted data, even if the last tag is missing."""
+    if not isinstance(text, str):
+        return False
+    text = text.strip()
+    pos = 0
+    while pos < len(text):
+        start = _TOOL_RESULT_OPEN.match(text, pos)
+        if not start:
+            return False
+        end = _TOOL_RESULT_CLOSE.search(text, start.end())
+        if end is None:
+            return True
+        pos = end.end()
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return pos > 0
+
+
+class ToolResultEchoError(Exception):
+    """A raw tool log must not be displayed or interpreted as new actions."""
+
+
+def _reject_tool_result(data):
+    choice = data["choices"][0]
+    text = choice["message"].get("content")
+    # Continuing copied history can expose more of the transcript and repeat indefinitely.
+    if choice.get("finish_reason") == "length" and _is_checkpoint_echo(text):
+        raise ToolResultEchoError("The model reached its output limit while copying conversation history. "
+                                  "The transcript was withheld and no continuation was requested.")
+    if _is_tool_result_echo(text):
+        raise ToolResultEchoError("The model returned a tool log instead of an answer. "
+                                  "The log was withheld and no commands were replayed.")
+
+
 class CheckpointEchoError(Exception):
     """The model kept returning serialized history instead of a reply."""
 
@@ -1244,6 +1283,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         # Retry the exact offending request, before parsing any examples as tool calls.
         while True:
             data = _upstream_chat(history, **options)
+            _reject_tool_result(data)
             if not _checkpoint_only(data):
                 return data
             retry()
@@ -1253,6 +1293,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         result = _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens,
                                temperature, jb, accept_retries, mode)
         # A response assembled from multiple chunks can become an echo only after cleanup.
+        _reject_tool_result(result)
         if not _checkpoint_only(result):
             return result
         retry()
@@ -1862,6 +1903,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/v1/responses":
                 return self._handle_responses(body)
             return self._send_json({"error": {"message": "not found", "type": "invalid_request_error"}}, 404)
+        except ToolResultEchoError as e:
+            return self._send_json({"error": {"message": str(e), "type": "tool_result_echo", "code": 422}}, 422)
         except CheckpointEchoError as e:
             # A 5xx would restart the retry budget in OpenCode.
             return self._send_json({"error": {"message": str(e), "type": "checkpoint_echo", "code": 422}}, 422)
