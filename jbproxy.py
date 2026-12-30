@@ -383,12 +383,20 @@ def _upstream_chat_once(messages, tools=None, tool_choice=None, effort=None, max
         "model": CFG.get("model"),
         "messages": messages,
         "max_tokens": max_tokens if max_tokens is not None else CFG.get("max_tokens", 4096),
-        "temperature": temperature if temperature is not None else CFG.get("temperature", 0.3),
     }
+    temp = temperature if temperature is not None else CFG.get("temperature", 0.3)
+    # Kimi K3 rejects any temperature ("not supported for kimi-k3 model"): a
+    # profile can set omit_temperature=true (or temperature=null) to drop it.
+    if temp is not None and not CFG.get("omit_temperature"):
+        payload["temperature"] = temp
     eff = effort if effort is not None else CFG.get("reasoning_effort", "low")
     forced = CFG.get("force_reasoning_effort")
     if forced is not None:
         eff = forced
+    # Kimi K3.1 rejects reasoning_effort "none" with HTTP 400. When a profile sets
+    # salvage_effort to a real level, map every "none" fallback to that level.
+    if eff == "none" and CFG.get("salvage_effort") not in (None, "none"):
+        eff = CFG["salvage_effort"]
     rfield = CFG.get("reasoning_field", "reasoning_effort")
     if eff is not None and rfield:
         payload[rfield] = eff

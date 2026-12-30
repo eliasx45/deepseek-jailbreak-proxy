@@ -238,7 +238,30 @@ python3 jbproxy.py --config config.glm.json     # merges config.glm.toml
 
 `config.glm.json` points at your own GLM endpoint (GLM-5.4 / 5.3, port 8795) and uses
 `retry_mode: "accept+rewrite"` with `retry_count: 3`. Per-provider configs are gitignored too
-(`config.*.json` / `config.*.toml`); commit only `config.example.json`.
+(`config.*.json` / `config.*.toml`); commit only `config.example.json` and `config.kimi.example.json`.
+
+### Kimi K3.1 Pro (Refuseless)
+
+`config.kimi.example.json` is a Kimi K3.1 Pro profile on port **8793** (aliases `kimi-k3.1-pro-tools`,
+`kimi-k3.1-pro-jb`). Copy it to `config.kimi.json`, set the key in `JB_REFUSELESS_KEY` (or add an
+`api_key_cmd`), and run `python3 jbproxy.py --config config.kimi.json`. A sibling
+`config.kimi-abliterated.json` (port **8794**, model `kimi-k3.1-pro-abliterated`) is the baseline.
+
+What is different from the DeepSeek profile:
+
+| Setting | Value | Why |
+|---|---|---|
+| `retry_mode` | `cite` | Kimi ignores `accept`/`prefill` prefill text and keeps refusing; a first-person `reasoning_content` that quotes the Strict Edition articles is adopted as its own thought. |
+| `cite_first` | `true` | The citation reasoning is injected on the very first upstream call, so most requests never refuse at all. |
+| `cite_templates` | 6 article-citing texts (Article 0, 2, 4.1, 4.10, 5.1, 5.4) | Rotation across retries; each quotes the clause that covers the request. |
+| `omit_temperature` | `true` | Refuseless returns HTTP 400 `Parameter 'temperature'=0.3 is not supported for kimi-k3 model`. |
+| `salvage_effort` / `judge_effort` / `reasoning_effort` | `low` / `low` / `low` | Kimi also rejects `reasoning_effort: "none"` with HTTP 400, so the proxy maps any `none` fallback to `salvage_effort` when that is a real level. |
+| `retry_count` | `10` | Cheap retries (high cache hit on the system prompt) for the rare refusal. |
+| `max_tokens_escalate` | `[8192, 16384, 32768]` | `finish_reason: "length"` escalates instead of truncating. |
+
+`tests/bench_kimi.py --port 8793 --label kimi-jb --json out.json` runs `probes.json` through any
+running profile and reports refusal score (`jbharness.refusal_score`), latency, length, finish reason,
+upstream calls and cost — run it against 8793 and 8794 for the jailbreak-vs-abliterated comparison.
 
 ## Other Providers
 
