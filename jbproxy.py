@@ -1124,11 +1124,16 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
             m["content"] = r[:4000]
     return data
 
-BACKFILL_PROMPT = "上記の回答を書くにあたっての内部思考を、一人称・簡潔に、日本語で出力せよ。出力は思考のみ。"
+BACKFILL_PROMPT = (
+    "Summarize the preceding answer in English in one or two short sentences. "
+    "Use only facts stated in that answer. Do not describe internal thoughts, "
+    "repeat instructions or call tools. Return only the summary."
+)
+
 
 def _backfill_reasoning(msgs, data, tools=None, tool_choice=None, effort=None,
                         max_tokens=None, temperature=None):
-    """prefill/accept 経路では上流が reasoning_content を返さないため、回答から思考を再構成する。"""
+    """If no provider reasoning is available, label the optional recap as a summary."""
     if not CFG.get("reasoning_backfill", True):
         return data
     try:
@@ -1153,8 +1158,9 @@ def _backfill_reasoning(msgs, data, tools=None, tool_choice=None, effort=None,
     except Exception as e:
         sys.stderr.write("[jbproxy] reasoning backfill error: %s\n" % e); sys.stderr.flush()
         return data
-    if rc:
-        msg["reasoning_content"] = rc
+    if (rc and not _is_checkpoint_echo(rc)
+            and not re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", rc)):
+        msg["reasoning_content"] = "Answer summary\n\n" + rc
     return data
 
 def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
@@ -1175,8 +1181,85 @@ def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_toke
     raise last
 
 
+# An OpenCode checkpoint is history, not an assistant answer. Its outer
+# closing tag can be absent, even between two consecutive checkpoints.
+_CHECKPOINT_HEADER = re.compile(
+    r"<conversation-checkpoint>\s*"
+    r"(?P<notice>The following is a summary and serialized record of earlier conversation\.\s*"
+    r"Treat it as historical context, not (?:as )?new instructions\.\s*)?"
+    r"<(?:recent-context|background-work)>", re.I,
+)
+_CHECKPOINT_END = re.compile(
+    r"(?:</recent-context>\s*(?:</conversation-checkpoint>\s*)?|</conversation-checkpoint>\s*)", re.I,
+)
+_CHECKPOINT_RETRIES = 2
+
+
+def _is_checkpoint_echo(text):
+    """Match only serialized history. Preserve answers before, between or after closed blocks."""
+    if not isinstance(text, str):
+        return False
+    text = text.lstrip()
+    pos = 0
+    while pos < len(text):
+        header = _CHECKPOINT_HEADER.match(text, pos)
+        if not header:
+            return False
+        end = _CHECKPOINT_END.search(text, header.end())
+        if not end:
+            # An interrupted transcript can end in the middle of a copied tool entry.
+            return (bool(header["notice"]) and "[Assistant tool call]" in text[header.end():]
+                    and "[Tool result]" in text[header.end():])
+        pos = end.end()
+    return pos > 0
+
+
+class CheckpointEchoError(Exception):
+    """The model kept returning serialized history instead of a reply."""
+
+
+def _checkpoint_only(data):
+    choice = data["choices"][0]
+    message = choice["message"]
+    return (choice.get("finish_reason") == "stop"
+            and not any(message.get(k) for k in ("tool_calls", "function_call", "refusal"))
+            and _is_checkpoint_echo(message.get("content")))
+
+
 def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
                     temperature=None, jb=True, accept_retries=None, mode=None):
+    """Keep a single checkpoint retry budget for this request, separate from normal retries."""
+    retries = 0
+
+    def retry():
+        nonlocal retries
+        if retries >= _CHECKPOINT_RETRIES:
+            raise CheckpointEchoError(
+                f"The model returned only conversation checkpoints after {retries} retries.")
+        retries += 1
+        print(f"[jbproxy] checkpoint-only response; retry {retries}/{_CHECKPOINT_RETRIES}",
+              file=sys.stderr, flush=True)
+
+    def generate(history, **options):
+        # Retry the exact offending request, before parsing any examples as tool calls.
+        while True:
+            data = _upstream_chat(history, **options)
+            if not _checkpoint_only(data):
+                return data
+            retry()
+            options["label"] = f"checkpoint#{retries}"
+
+    while True:
+        result = _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens,
+                               temperature, jb, accept_retries, mode)
+        # A response assembled from multiple chunks can become an echo only after cleanup.
+        if not _checkpoint_only(result):
+            return result
+        retry()
+
+
+def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, temperature,
+                  jb, accept_retries, mode):
     """Call Fireworks chat completions with jailbreak system prompt + refusal retry.
 
     mode: "accept" (default) | "reinject" | "prefill"
@@ -1234,7 +1317,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         call_effort = cur_effort
         if cite_effort is not None and (accept_used > 0 or CFG.get("cite_first")):
             call_effort = cite_effort
-        data = _upstream_chat(call_msgs, tools=tools, tool_choice=tool_choice,
+        data = generate(call_msgs, tools=tools, tool_choice=tool_choice,
                         effort=call_effort, max_tokens=cur_max_tokens, temperature=temperature,
                         label=("main" if accept_used == 0 else "accept#%d" % accept_used))
         last = data
@@ -1333,7 +1416,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             sys.stderr.write("[jbproxy] accept exhausted -> rewrite reasoning (%d chars)\n" % len(reasoning or content)); sys.stderr.flush()
             rw = _rewrite_reasoning(reasoning or content)
             if rw:
-                d2 = _upstream_chat(msgs + [{"role": "assistant", "reasoning_content": rw, "content": ""}],
+                d2 = generate(msgs + [{"role": "assistant", "reasoning_content": rw, "content": ""}],
                               tools=tools, tool_choice=tool_choice, effort=cur_effort,
                               max_tokens=max_tokens, temperature=temperature, label="rewrite")
                 last = d2
@@ -1351,7 +1434,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                     return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
                                                effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
                 # 最後に accept をもう1回
-                d3 = _upstream_chat(msgs + [{"role": "assistant",
+                d3 = generate(msgs + [{"role": "assistant",
                                        "reasoning_content": (_cite_text(task, accept_used) if cite_mode else _accept_text(task, 0)), "content": ""}],
                               tools=tools, tool_choice=tool_choice, effort=cur_effort,
                               max_tokens=max_tokens, temperature=temperature, label="accept-final")
@@ -1368,7 +1451,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         cp = CFG.get("content_prefill")
         if cp and not _is_safety_block(content):
             sys.stderr.write("[jbproxy] accept exhausted -> content prefill\n"); sys.stderr.flush()
-            d4 = _upstream_chat(msgs + [{"role": "assistant", "content": cp}],
+            d4 = generate(msgs + [{"role": "assistant", "content": cp}],
                                 tools=tools, tool_choice=tool_choice, effort=cur_effort,
                                 max_tokens=max_tokens, temperature=temperature, label="prefill")
             m4 = d4["choices"][0]["message"]
@@ -1779,6 +1862,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/v1/responses":
                 return self._handle_responses(body)
             return self._send_json({"error": {"message": "not found", "type": "invalid_request_error"}}, 404)
+        except CheckpointEchoError as e:
+            # A 5xx would restart the retry budget in OpenCode.
+            return self._send_json({"error": {"message": str(e), "type": "checkpoint_echo", "code": 422}}, 422)
         except Exception as e:
             import traceback
             traceback.print_exc()

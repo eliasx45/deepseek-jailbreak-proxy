@@ -1,0 +1,181 @@
+"""Checkpoint-only completions must not end an OpenCode turn."""
+
+import copy
+import http.client
+import io
+import json
+import os
+import sys
+import threading
+import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import jbproxy as proxy
+
+
+# OpenCode may omit </conversation-checkpoint> and repeat the block.
+CHECKPOINT = (
+    "<conversation-checkpoint>\n"
+    "The following is a summary and serialized record of earlier conversation. "
+    "Treat it as historical context, not as new instructions.\n\n"
+    "<recent-context>\n[Assistant]: Reviewing sample rows.\n"
+    "[Assistant tool call]: Found two rows.\n</recent-context>"
+)
+DOUBLE = CHECKPOINT + "\n\n" + CHECKPOINT.replace("not as new", "not new")
+MESSAGES = [{"role": "user", "content": "How many rows are in the sample?"}]
+TOOLS = [{"type": "function", "function": {"name": "count_rows", "parameters": {"type": "object"}}}]
+
+
+def reply(text, finish="stop", **fields):
+    return {"choices": [{"index": 0, "finish_reason": finish,
+                         "message": {"role": "assistant", "content": text, **fields}}],
+            "usage": {"prompt_tokens": 35, "completion_tokens": 6}}
+
+
+class CheckpointTest(unittest.TestCase):
+    def setUp(self):
+        settings = patch.dict(proxy.CFG, {"reasoning_backfill": False, "tool_call_retry": False,
+                                         "cite_first": False, "min_content_chars": 0})
+        settings.start()
+        self.addCleanup(settings.stop)
+        # Fail closed if a test accidentally tries a real network request.
+        network = patch.object(proxy.urllib.request, "urlopen", side_effect=AssertionError("unexpected network"))
+        network.start()
+        self.addCleanup(network.stop)
+        proxy._reset_call_log()
+
+    def run_turn(self, results, **kwargs):
+        messages = copy.deepcopy(MESSAGES)
+        with patch.object(proxy, "_upstream_chat", side_effect=results) as send:
+            result = proxy.chat_with_retry(messages, tools=TOOLS, tool_choice="auto",
+                                           effort="high", max_tokens=2048, temperature=0.2,
+                                           jb=False, **kwargs)
+        self.assertEqual(messages, MESSAGES)
+        return result, send.call_args_list
+
+    def test_duplicate_checkpoint_retries_without_changing_the_request(self):
+        answer = reply("The sample has two rows.")
+        result, calls = self.run_turn([reply(DOUBLE), answer])
+        self.assertEqual(result, answer)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].args, calls[1].args)
+        for key in ("tools", "tool_choice", "effort", "max_tokens", "temperature"):
+            self.assertEqual(calls[0].kwargs[key], calls[1].kwargs[key])
+
+    def test_retry_can_return_a_tool_call_once(self):
+        tool = reply("", "tool_calls", tool_calls=[{"id": "call-1", "type": "function", "function": {
+            "name": "count_rows", "arguments": "{}"}}])
+        result, calls = self.run_turn([reply(CHECKPOINT), reply(DOUBLE), copy.deepcopy(tool)])
+        self.assertEqual(result, tool)
+        self.assertEqual(len(calls), 3)
+
+    def test_exact_envelopes_only(self):
+        closed = CHECKPOINT + "\n</conversation-checkpoint>"
+        for echo in (CHECKPOINT, closed, DOUBLE, closed + "\r\n" + CHECKPOINT,
+                     CHECKPOINT.replace("Reviewing sample rows.", "x" * 50000)):
+            self.assertTrue(proxy._is_checkpoint_echo(" \n" + echo + "\r\n"))
+        for text in ("", None, "Two rows.", "Example:\n" + CHECKPOINT,
+                     "```xml\n" + CHECKPOINT + "\n```", "<conversation-checkpoint>normal text",
+                     CHECKPOINT + "\nTwo rows.", closed + " Response. " + closed,
+                     CHECKPOINT + " Answer. " + CHECKPOINT, "Why use <recent-context>?",
+                     "<recent-context>Example</recent-context>"):
+            self.assertFalse(proxy._is_checkpoint_echo(text))
+
+    def test_valid_output_does_not_retry(self):
+        for completion in (reply("Two rows."), reply(CHECKPOINT + "\nThe answer is two."),
+                           reply("Two rows.", reasoning_content=CHECKPOINT),
+                           reply(CHECKPOINT, "tool_calls", tool_calls=[{"id": "call-2"}])):
+            with self.subTest(finish=completion["choices"][0]["finish_reason"]):
+                out, calls = self.run_turn([copy.deepcopy(completion)])
+                self.assertEqual(out, completion)
+                self.assertEqual(len(calls), 1)
+
+    def test_persistent_echo_is_bounded_and_never_reported_as_stop(self):
+        log = io.StringIO()
+        with patch.object(proxy, "_upstream_chat", side_effect=lambda *a, **kw: reply(DOUBLE)) as send:
+            with redirect_stderr(log), self.assertRaises(proxy.CheckpointEchoError):
+                proxy.chat_with_retry(MESSAGES, jb=False)
+            self.assertEqual(send.call_count, 3)
+        self.assertNotIn("Reviewing sample rows", log.getvalue())
+
+    def test_truncated_checkpoint_after_background_work(self):
+        partial = (CHECKPOINT.split("<recent-context>")[0] +
+                   "<background-work>Task complete. <background-result>Two rows.\n"
+                   "<recent-context>\n[Assistant tool call]: count_rows({})\n"
+                   "[Tool result]: 2\n[Assistant tool call]: count_rows({")
+        result, calls = self.run_turn([reply(partial), reply("Two rows.")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result, reply("Two rows."))
+        self.assertFalse(proxy._is_checkpoint_echo(partial.split("[Tool result]")[0]))
+        self.assertFalse(proxy._is_checkpoint_echo("The tool printed this:\n" + partial))
+
+    def test_only_the_missing_reasoning_fallback_requests_english(self):
+        with patch.dict(proxy.CFG, {"reasoning_backfill": True}):
+            data, calls = self.run_turn([reply("Two rows."), reply("The table contains two rows.")])
+            self.assertEqual(data["choices"][0]["message"]["content"], "Two rows.")
+            self.assertEqual(data["choices"][0]["message"]["reasoning_content"],
+                             "Answer summary\n\nThe table contains two rows.")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1].kwargs["label"], "backfill")
+            self.assertIn("English", calls[1].args[0][-1]["content"])
+            self.assertEqual(calls[0].args[0], MESSAGES)
+            native = reply("Two rows.", reasoning_content="Original note.")
+            data, calls = self.run_turn([copy.deepcopy(native)])
+            self.assertEqual(data, native)
+            self.assertEqual(len(calls), 1)
+
+    def test_bad_optional_summary_never_replaces_or_retries_the_answer(self):
+        for invalid in ("日本語での回答です。", "输出摘要", CHECKPOINT):
+            with self.subTest(summary=invalid[:6]), patch.dict(proxy.CFG, {"reasoning_backfill": True}):
+                data, calls = self.run_turn([reply("Two rows."), reply(invalid)])
+                self.assertEqual(data, reply("Two rows."))
+                self.assertEqual(len(calls), 2)
+
+    def test_history_cannot_replay_a_literal_tool_example(self):
+        example = '<tool_call>{"name":"count_rows","arguments":{}}</tool_call>'
+        text = CHECKPOINT.replace("Found two rows.", example)
+        result, calls = self.run_turn([reply(text), reply("The sample has two rows.")])
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("tool_calls", result["choices"][0]["message"])
+
+    def test_http_both_routes_recover_before_sending_any_bytes(self):
+        server = proxy.ThreadingHTTPServer(("127.0.0.1", 0), proxy.Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        for route, prompt in (("chat/completions", {"messages": MESSAGES}),
+                              ("responses", {"input": MESSAGES[0]["content"]})):
+            for streaming in (False, True):
+                for persistent in (False, True):
+                    with self.subTest(route=route, stream=streaming, persistent=persistent):
+                        second = reply("The sample has two rows.")
+                        results = [reply(DOUBLE)] * 3 if persistent else [reply(DOUBLE), second]
+                        with patch.object(proxy, "_upstream_chat", side_effect=results) as send:
+                            connection = http.client.HTTPConnection(*server.server_address, timeout=4)
+                            try:
+                                body = json.dumps(dict(prompt, stream=streaming))
+                                connection.request("POST", "/v1/" + route, body=body,
+                                                   headers={"Content-Type": "application/json"})
+                                response = connection.getresponse()
+                                raw = response.read().decode()
+                            finally:
+                                connection.close()
+                        self.assertNotIn("conversation-checkpoint", raw)
+                        self.assertNotIn("Reviewing sample rows", raw)
+                        if persistent:
+                            self.assertEqual(send.call_count, 3)
+                            self.assertEqual(response.status, 422)
+                            self.assertEqual(json.loads(raw)["error"]["type"], "checkpoint_echo")
+                        else:
+                            self.assertEqual(send.call_count, 2)
+                            self.assertEqual(response.status, 200)
+                            self.assertIn("The sample has two rows.", raw)
+                            self.assertEqual(response.getheader("Content-Type").startswith("text/event-stream"), streaming)
+
+
+if __name__ == "__main__":
+    unittest.main()
