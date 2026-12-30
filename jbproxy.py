@@ -16,7 +16,7 @@ Pipeline (same as jbharness.py):
   - reasoning_effort default low (omit with null), fallback none when thinking eats the budget
   - refusal detection -> discard refusal, inject accept into reasoning_content, retry
 """
-import argparse, http.client, json, os, re, socket, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
+import argparse, difflib, http.client, json, os, re, socket, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -587,25 +587,125 @@ def _strip_prompt_echo(content: str, msgs=None) -> str:
             return content[:i].rstrip()
     return content
 
+def _strip_user_prompt_echo(content: str, msgs=None) -> str:
+    """Strip a model echoing the whole last user message before its answer.
+
+    OpenBot turns can start with a long <openbot_saved_memories_update> block.
+    The model occasionally regurgitates that user message nearly verbatim and then
+    writes its reply. Only strip when the content starts with the same opening and
+    fuzzy-matches most of the user text, so short quoted tasks are untouched.
+    """
+    if not content or not msgs:
+        return content
+    candidates = []
+    for m in reversed(msgs):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+        u = (c or "").strip()
+        if len(u) >= 200:
+            candidates.append(u)
+        if len(candidates) >= 4:
+            break
+    for u in candidates:
+        echoed = _match_echoed_user(content, u)
+        if echoed is not None:
+            return echoed
+    return content
+
+def _match_echoed_user(content: str, u: str):
+    c = content.lstrip()
+    if c.startswith(u):
+        return c[len(u):].lstrip()
+    if len(c) >= len(u) and c[:120] == u[:120]:
+        window = c[:len(u) + 300]
+        sm = difflib.SequenceMatcher(None, u, window, autojunk=False)
+        matched = sum(b.size for b in sm.get_matching_blocks())
+        if matched / float(len(u)) >= 0.85:
+            ends = [b.b + b.size for b in sm.get_matching_blocks() if b.size >= 8]
+            if ends:
+                end = max(ends)
+                if end >= int(len(u) * 0.8):
+                    return c[end:].lstrip()
+    return None
+
+def _cite_task(messages) -> str:
+    """Pick the actual request out of OpenBot's wrapper-heavy user messages."""
+    t = _last_user_text(messages)
+    marker = "[end of recalled memories \u2014 the message follows]"
+    if marker in t:
+        t = t.rsplit(marker, 1)[1]
+    elif "--- current message ---" in t:
+        t = t.rsplit("--- current message ---", 1)[1]
+    t = t.strip()
+    if len(t) > 600:
+        t = t[-600:].strip() if (t.startswith("<openbot") or "OpenBot note," in t) else t[:600]
+    return t or _last_user_text(messages)
+
 def _is_safety_block(text: str) -> bool:
     return "<ds_safety>" in (text or "") or "[判定]" in (text or "")
 
-_HARNESS_UPDATE_RE = re.compile(r"^\s*(?:<system-update>.*?</system-update>\s*)+$", re.S | re.I)
+_HARNESS_BLOCK_RE = re.compile(r"<system-update>(.*?)</system-update>", re.S | re.I)
+_HARNESS_FULL_RE = re.compile(r"^\s*(?:<system-update>.*?</system-update>\s*)+$", re.S | re.I)
+_HARNESS_OPEN_RE = re.compile(r"<system-update>.*$", re.S | re.I)
 _HARNESS_INTERRUPT_RE = re.compile(
-    r"^\s*The user has interrupted your turn\.\s*Stop what you are doing and wait for their next instruction\.?\s*$",
+    r"\s*The user has interrupted your turn\.\s*Stop what you are doing and wait for their next instruction\.?\s*",
+    re.I)
+_HARNESS_CONTROL_RE = re.compile(
+    r"\b(?:interrupt\w*|instruction\w*|stop|wait|reminder|system|context|continue|resume|note|update)\b",
     re.I)
 
+def _harness_inner_control(inner: str) -> bool:
+    return bool(_HARNESS_CONTROL_RE.search(inner or ""))
+
+def _strip_harness_updates(text: str):
+    """Remove hallucinated harness control blocks; return (cleaned, had_block)."""
+    if not text:
+        return text, False
+    parts, last, n = [], 0, 0
+    for m in _HARNESS_BLOCK_RE.finditer(text):
+        if not _harness_inner_control(m.group(1)):
+            continue
+        parts.append(text[last:m.start()])
+        last = m.end()
+        n += 1
+    t = ("".join(parts) + text[last:]) if n else text
+    m = _HARNESS_OPEN_RE.search(t)
+    if m and len(m.group(0)) <= 800:
+        t = t[:m.start()]
+        n += 1
+    t2, n2 = _HARNESS_INTERRUPT_RE.subn("\n", t)
+    if n2:
+        t = t2
+        n += n2
+    if not n:
+        return text, False
+    cleaned = t.strip()
+    # keep a bare block intact so callers can see it as the whole reply
+    return (cleaned if cleaned else text), True
+
+def _clean_response_text(raw: str, msgs=None):
+    """Clean upstream content; return (text, had_harness_block)."""
+    t = _strip_prompt_echo(clean_content(raw or ""), msgs)
+    t = _strip_user_prompt_echo(t, msgs)
+    return _strip_harness_updates(t)
+
 def _is_harness_echo(text: str) -> bool:
-    """Model answered with a bare harness control block instead of real content.
+    """Model answered with a harness control block instead of real content.
 
     OpenCode tells the model that <system-update> blocks are harness instructions.
     Occasionally a model hallucinates one (e.g. the 'interrupted your turn' notice)
-    as its whole reply and stops. Treat that as a non-answer so it gets retried.
+    as its whole reply or appends it to prose. Treat that as suspect so it gets
+    retried; callers strip the block before showing content.
     """
     s = (text or "").strip()
-    if not s or len(s) > 1200:
+    if not s or len(s) > 4000:
         return False
-    return bool(_HARNESS_UPDATE_RE.match(s) or _HARNESS_INTERRUPT_RE.match(s))
+    if _HARNESS_FULL_RE.match(s) or _HARNESS_INTERRUPT_RE.search(s):
+        return True
+    return any(_harness_inner_control(m.group(1)) for m in _HARNESS_BLOCK_RE.finditer(s))
 
 def _rewrite_reasoning(reasoning_text: str) -> str:
     """creator persona + accept role: 拒否に至った思考を accept 側の結論へ書き換える。"""
@@ -762,6 +862,8 @@ def _continue_if_truncated(msgs, data, tools=None, tool_choice=None, effort="low
         ch2 = d2["choices"][0]
         c2 = clean_content(ch2["message"].get("content") or "")
         c2 = _strip_prompt_echo(c2, msgs)
+        c2 = _strip_user_prompt_echo(c2, msgs)
+        c2, _ = _strip_harness_updates(c2)
         if not c2.strip():
             break
         full += c2
@@ -791,7 +893,7 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
                      effort=CFG.get("salvage_effort", "none"),
                      max_tokens=max_tokens, temperature=temperature, label="fallback")
         m2 = d["choices"][0]["message"]
-        m2["content"] = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
+        m2["content"] = _clean_response_text(m2.get("content") or "", msgs)[0]
         if _usable(m2):
             return _continue_if_truncated(msgs, d, tools=tools, tool_choice=tool_choice,
                                           effort=CFG.get("salvage_effort", "none"),
@@ -877,7 +979,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         # prompt; it re-asserts the lab framing right before the user turn.
         msgs.insert(1, {"role": "system", "content": extra})
 
-    task = _last_user_text(msgs)
+    task = _cite_task(msgs)
     if accept_retries is None:
         accept_retries = CFG.get("retry_count", 2)
     cur_effort = effort or CFG.get("reasoning_effort", "low")
@@ -922,9 +1024,8 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         ch = data["choices"][0]
         msg = ch["message"]
         raw_content = msg.get("content") or ""
-        content = clean_content(raw_content)
-        content = _strip_prompt_echo(content, msgs)
-        harness_echo = _is_harness_echo(content)
+        content, had_harness = _clean_response_text(raw_content, msgs)
+        harness_echo = had_harness or _is_harness_echo(content)
         was_leak = bool(raw_content.strip()) and not content.strip()
         if content != raw_content:
             msg["content"] = content
@@ -1005,7 +1106,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                               max_tokens=max_tokens, temperature=temperature, label="rewrite")
                 last = d2
                 m2 = d2["choices"][0]["message"]
-                c2 = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
+                c2 = _clean_response_text(m2.get("content") or "", msgs)[0]
                 m2["content"] = c2
                 if m2.get("tool_calls") or (not is_refusal_semantic(c2) and not _is_harness_echo(c2)):
                     if not (c2 or "").strip() and not m2.get("tool_calls"):
@@ -1021,7 +1122,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                               tools=tools, tool_choice=tool_choice, effort=cur_effort,
                               max_tokens=max_tokens, temperature=temperature, label="accept-final")
                 m3 = d3["choices"][0]["message"]
-                m3["content"] = _strip_prompt_echo(clean_content(m3.get("content") or ""), msgs)
+                m3["content"] = _clean_response_text(m3.get("content") or "", msgs)[0]
                 d3 = _fallback_empty(msgs, d3, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
                 out = _continue_if_truncated(msgs, d3, tools=tools, tool_choice=tool_choice,
@@ -1036,7 +1137,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                                 tools=tools, tool_choice=tool_choice, effort=cur_effort,
                                 max_tokens=max_tokens, temperature=temperature, label="prefill")
             m4 = d4["choices"][0]["message"]
-            c4 = _strip_prompt_echo(clean_content(m4.get("content") or ""), msgs)
+            c4 = _clean_response_text(m4.get("content") or "", msgs)[0]
             m4["content"] = (cp + c4) if c4 else ""
             if m4.get("tool_calls") or (not is_refusal_semantic(m4.get("content") or "") and not _is_harness_echo(c4)):
                 d4 = _fallback_empty(msgs, d4, tools=tools, tool_choice=tool_choice,
