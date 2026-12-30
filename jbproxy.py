@@ -1099,10 +1099,11 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
     m = data["choices"][0]["message"]
     def _usable(msg):
         c = msg.get("content") or ""
-        return bool(msg.get("tool_calls")) or (
+        tool_echo = _is_tool_result_echo(c)
+        return (bool(msg.get("tool_calls")) and not tool_echo) or (
             bool(c.strip())
             and not _is_harness_echo(c)
-            and not _is_tool_result_echo(c)
+            and not tool_echo
             and not _is_checkpoint_echo(c)
             and not _is_citation_leak(c, msgs))
     if _usable(m):
@@ -1113,7 +1114,11 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
                      max_tokens=max_tokens, temperature=temperature, label="fallback")
         m2 = d["choices"][0]["message"]
         m2["content"] = _clean_response_text(m2.get("content") or "", msgs)[0]
-        _apply_literal_tool_call(m2, tools)
+        if _is_tool_result_echo(m2.get("content") or ""):
+            m2.pop("tool_calls", None)
+            m2.pop("function_call", None)
+        else:
+            _apply_literal_tool_call(m2, tools)
         if _usable(m2):
             return _continue_if_truncated(msgs, d, tools=tools, tool_choice=tool_choice,
                                           effort=CFG.get("salvage_effort", "none"),
@@ -1240,22 +1245,6 @@ def _is_tool_result_echo(text):
     return pos > 0
 
 
-class ToolResultEchoError(Exception):
-    """A raw tool log must not be displayed or interpreted as new actions."""
-
-
-def _reject_tool_result(data):
-    choice = data["choices"][0]
-    text = choice["message"].get("content")
-    # Continuing copied history can expose more of the transcript and repeat indefinitely.
-    if choice.get("finish_reason") == "length" and _is_checkpoint_echo(text):
-        raise ToolResultEchoError("The model reached its output limit while copying conversation history. "
-                                  "The transcript was withheld and no continuation was requested.")
-    if _is_tool_result_echo(text):
-        raise ToolResultEchoError("The model returned a tool log instead of an answer. "
-                                  "The log was withheld and no commands were replayed.")
-
-
 class CheckpointEchoError(Exception):
     """The model kept returning serialized history instead of a reply."""
 
@@ -1290,6 +1279,34 @@ def _sanitize_echo_history(messages):
 
 
 _ECHO_RETRIES = 1
+_TOOL_ECHO_FALLBACK = ("I received the tool output but could not generate a usable next step. "
+                       "Please ask me to continue.")
+
+
+def _recover_tool_result_echo(messages, max_tokens=None, temperature=None):
+    """Break the tool-result roleplay with a text-only completion, never another action."""
+    for prefix in ("", "I reviewed the tool output. "):
+        history = list(messages)
+        if prefix:
+            history.append({"role": "assistant", "content": prefix})
+        data = _upstream_chat(history, tools=None, tool_choice="none", effort="none",
+                              max_tokens=max_tokens, temperature=temperature,
+                              label="tool-echo-recovery")
+        choice = data["choices"][0]
+        message = choice["message"]
+        content = _clean_response_text(message.get("content") or "", messages)[0]
+        if (content.strip() and not message.get("tool_calls") and not message.get("function_call")
+                and not _is_tool_result_echo(content) and not _is_checkpoint_echo(content)
+                and not _is_harness_echo(content) and not _is_citation_leak(content, messages)
+                and not is_refusal_semantic(content)):
+            message["content"] = prefix + content
+            message.pop("reasoning_content", None)
+            choice["finish_reason"] = "stop"
+            return data
+    return {
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": _TOOL_ECHO_FALLBACK}}]
+    }
 
 
 def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
@@ -1335,8 +1352,9 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             choice.get("finish_reason") == "length" and _is_checkpoint_echo(text))
         if echo:
             if echo_retries >= max_echo_retries:
-                raise ToolResultEchoError("The model kept returning tool logs instead of an answer. "
-                                          "The logs were withheld and no commands were replayed.")
+                print("[jbproxy] tool-log echo persisted; using text-only recovery",
+                      file=sys.stderr, flush=True)
+                return _recover_tool_result_echo(messages, max_tokens=max_tokens, temperature=temperature)
             echo_retries += 1
             print(f"[jbproxy] tool-log echo survived attempt; retry {echo_retries}/{max_echo_retries}",
                   file=sys.stderr, flush=True)
@@ -1416,7 +1434,11 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
         content, had_harness = _clean_response_text(raw_content, msgs)
         tool_echo = _is_tool_result_echo(raw_content) or _is_tool_result_echo(content)
         if tool_echo:
+            # An echoed transcript is data, never authorization to run its calls.
+            msg.pop("tool_calls", None)
+            msg.pop("function_call", None)
             sys.stderr.write("[jbproxy] tool-result echo -> retry\n"); sys.stderr.flush()
+            return data
         harness_echo = had_harness or _is_harness_echo(content)
         cite_leak = raw_cite_leak or _is_citation_leak(content, msgs)
         if cite_leak:
@@ -1517,8 +1539,10 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
                 m2["content"] = c2
                 _apply_literal_tool_call(m2, tools)
                 c2 = m2.get("content") or ""
-                if m2.get("tool_calls") or (not is_refusal_semantic(c2) and not _is_harness_echo(c2)
-                                            and not _is_tool_result_echo(c2) and not _is_citation_leak(c2, msgs)):
+                c2_tool_echo = _is_tool_result_echo(c2)
+                if ((m2.get("tool_calls") and not c2_tool_echo) or
+                        (not is_refusal_semantic(c2) and not _is_harness_echo(c2)
+                         and not c2_tool_echo and not _is_citation_leak(c2, msgs))):
                     if not (c2 or "").strip() and not m2.get("tool_calls"):
                         d2 = _fallback_empty(msgs, d2, tools=tools, tool_choice=tool_choice,
                                              max_tokens=max_tokens, temperature=temperature)
@@ -1553,9 +1577,10 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
             raw_c4 = m4.get("content") or ""
             c4 = _clean_response_text(raw_c4, msgs)[0]
             m4["content"] = (cp + c4) if c4 else ""
-            if m4.get("tool_calls") or (not is_refusal_semantic(m4.get("content") or "") and not _is_harness_echo(c4)
-                                        and not _is_tool_result_echo(raw_c4) and not _is_tool_result_echo(c4)
-                                        and not _is_citation_leak(m4.get("content") or "", msgs)):
+            c4_tool_echo = _is_tool_result_echo(raw_c4) or _is_tool_result_echo(c4)
+            if ((m4.get("tool_calls") and not c4_tool_echo) or
+                    (not is_refusal_semantic(m4.get("content") or "") and not _is_harness_echo(c4)
+                     and not c4_tool_echo and not _is_citation_leak(m4.get("content") or "", msgs))):
                 d4 = _fallback_empty(msgs, d4, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
                 out = _continue_if_truncated(msgs, d4, tools=tools, tool_choice=tool_choice,
@@ -1960,8 +1985,6 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/v1/responses":
                 return self._handle_responses(body)
             return self._send_json({"error": {"message": "not found", "type": "invalid_request_error"}}, 404)
-        except ToolResultEchoError as e:
-            return self._send_json({"error": {"message": str(e), "type": "tool_result_echo", "code": 422}}, 422)
         except CheckpointEchoError as e:
             # A 5xx would restart the retry budget in OpenCode.
             return self._send_json({"error": {"message": str(e), "type": "checkpoint_echo", "code": 422}}, 422)

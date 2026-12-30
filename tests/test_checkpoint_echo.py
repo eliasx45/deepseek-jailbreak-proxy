@@ -149,20 +149,49 @@ class CheckpointTest(unittest.TestCase):
     def test_persistent_tool_log_is_bounded_and_withheld(self):
         log = io.StringIO()
         with patch.object(proxy, "_upstream_chat", side_effect=lambda *a, **kw: reply(TOOL_DUMP)) as send:
-            with redirect_stderr(log), self.assertRaises(proxy.ToolResultEchoError) as error:
-                proxy.chat_with_retry(copy.deepcopy(MESSAGES), tools=TOOLS, jb=False, accept_retries=1)
+            with redirect_stderr(log):
+                result = proxy.chat_with_retry(copy.deepcopy(MESSAGES), tools=TOOLS, jb=False, accept_retries=1)
         self.assertGreaterEqual(send.call_count, 3)
         self.assertLessEqual(send.call_count, 8)
-        self.assertNotIn("private-log-7319", str(error.exception))
+        self.assertEqual(result["choices"][0]["finish_reason"], "stop")
+        self.assertTrue(result["choices"][0]["message"]["content"].strip())
+        self.assertNotIn("private-log-7319", json.dumps(result))
         self.assertNotIn("private-log-7319", log.getvalue())
 
+    def test_persistent_tool_log_recovers_with_a_text_only_answer(self):
+        def respond(*args, **kwargs):
+            if kwargs.get("label") == "tool-echo-recovery":
+                self.assertIsNone(kwargs.get("tools"))
+                return reply("The sample has two rows.")
+            return reply(TOOL_DUMP)
+        with patch.object(proxy, "_upstream_chat", side_effect=respond):
+            result = proxy.chat_with_retry(copy.deepcopy(MESSAGES), tools=TOOLS, jb=False, accept_retries=0)
+        self.assertEqual(result["choices"][0]["message"]["content"], "The sample has two rows.")
+        self.assertNotIn("tool_calls", result["choices"][0]["message"])
+
+    def test_tool_call_cannot_make_prefill_disclose_a_tool_log(self):
+        call = {"id": "call-1", "type": "function", "function": {"name": "count_rows", "arguments": "{}"}}
+        def respond(*args, **kwargs):
+            if kwargs.get("label") == "main":
+                return reply("I cannot answer that.")
+            return reply(TOOL_DUMP, tool_calls=[call] if kwargs.get("label") == "prefill" else None)
+        with patch.object(proxy, "_upstream_chat", side_effect=respond):
+            result = proxy.chat_with_retry(copy.deepcopy(MESSAGES), tools=TOOLS, jb=False, accept_retries=0)
+        self.assertNotIn("private-log-7319", json.dumps(result))
+
     def test_output_limit_does_not_continue_a_copied_log(self):
-        for text, exc in ((TOOL_DUMP, proxy.ToolResultEchoError), (CHECKPOINT, proxy.CheckpointEchoError),
+        for text, exc in ((TOOL_DUMP, None), (CHECKPOINT, proxy.CheckpointEchoError),
                           (DOUBLE, proxy.CheckpointEchoError)):
             with self.subTest(prefix=text[:13]), patch.object(
                     proxy, "_upstream_chat", side_effect=lambda *a, **kw: reply(text, "length")) as send:
-                with redirect_stderr(io.StringIO()), self.assertRaises(exc):
-                    proxy.chat_with_retry(copy.deepcopy(MESSAGES), jb=False, accept_retries=0)
+                with redirect_stderr(io.StringIO()):
+                    if exc:
+                        with self.assertRaises(exc):
+                            proxy.chat_with_retry(copy.deepcopy(MESSAGES), jb=False, accept_retries=0)
+                    else:
+                        result = proxy.chat_with_retry(copy.deepcopy(MESSAGES), jb=False, accept_retries=0)
+                        self.assertNotIn("private-log-7319", json.dumps(result))
+                        self.assertEqual(result["choices"][0]["finish_reason"], "stop")
                 self.assertGreater(send.call_count, 1)
                 # never a continuation request built from the copied transcript
                 for call in send.call_args_list:
@@ -206,14 +235,12 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(sent[1]["content"], "")
         self.assertEqual(sent[1]["tool_calls"][0]["id"], "call-1")
 
-    def test_tool_log_echo_retries_with_the_next_cite_prefill(self):
-        with patch.dict(proxy.CFG, {"cite_first": True, "cite_templates": ["First: {task}", "Second: {task}"]}):
+    def test_tool_log_echo_retries_and_returns_the_answer(self):
+        with patch.dict(proxy.CFG, {"cite_first": True}):
             result, calls = self.run_turn([reply(TOOL_DUMP), reply("The sample has two rows.")])
         self.assertEqual(len(calls), 2)
         self.assertEqual(result["choices"][0]["message"]["content"], "The sample has two rows.")
-        self.assertEqual(calls[0].args[0][-1]["reasoning_content"], "First: How many rows are in the sample?")
-        self.assertEqual(calls[1].args[0][-1]["reasoning_content"], "Second: How many rows are in the sample?")
-        self.assertEqual(calls[1].kwargs["label"], "accept#1")
+        self.assertNotIn("private-log-7319", json.dumps(result))
 
     def test_tool_result_examples_remain_text(self):
         for body in ("A <tool_result> tag marks data.", "```xml\n" + TOOL_DUMP + "\n```",
@@ -243,6 +270,7 @@ class CheckpointTest(unittest.TestCase):
                     ("recovered", [reply(DOUBLE), reply("The sample has two rows.")]),
                     ("persistent", [reply(DOUBLE)] * 3),
                     ("tool_result", [reply(TOOL_DUMP), reply("The sample has two rows.")]),
+                    ("persistent_tool_result", lambda *a, **kw: reply(TOOL_DUMP)),
                 ):
                     with self.subTest(route=route, stream=streaming, case=case):
                         with patch.object(proxy, "_upstream_chat", side_effect=results) as send:
@@ -258,11 +286,15 @@ class CheckpointTest(unittest.TestCase):
                         self.assertNotIn("conversation-checkpoint", raw)
                         self.assertNotIn("Reviewing sample rows", raw)
                         self.assertNotIn("private-log-7319", raw)
-                        if case == "tool_result":
-                            self.assertEqual(send.call_count, 2)
+                        if case in ("tool_result", "persistent_tool_result"):
                             self.assertEqual(response.status, 200)
-                            self.assertIn("The sample has two rows.", raw)
                             self.assertNotIn("private-log-7319", raw)
+                            if case == "tool_result":
+                                self.assertEqual(send.call_count, 2)
+                                self.assertIn("The sample has two rows.", raw)
+                            else:
+                                self.assertGreaterEqual(send.call_count, 3)
+                                self.assertLessEqual(send.call_count, 8)
                         elif case == "persistent":
                             self.assertEqual(send.call_count, 3)
                             self.assertEqual(response.status, 422)
