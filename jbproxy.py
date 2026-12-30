@@ -421,6 +421,12 @@ def _upstream_chat_once(messages, tools=None, tool_choice=None, effort=None, max
                 data = json.loads(raw)
             _record_usage(label, data)
             return data
+    except urllib.error.URLError as e:
+        # TLS handshake resets / DNS hiccups arrive as URLError, not as raw
+        # ConnectionResetError. Treat them as retryable like a dropped stream.
+        sys.stderr.write("[jbproxy] upstream connection error (%s): %s\n" % (label, e))
+        sys.stderr.flush()
+        raise UpstreamTimeout("connection error: %s" % e)
     except (TimeoutError, socket.timeout) as e:
         sys.stderr.write("[jbproxy] upstream timeout (%s): %s\n" % (label, e))
         sys.stderr.flush()
@@ -522,6 +528,12 @@ def clean_content(text: str) -> str:
     t = re.sub(r"<summary>.*?</summary>\s*", "", t, flags=re.S | re.I)
     if re.match(r"^\s*</?(?:analysis|summary)>", t, re.I):
         return ""
+    # <ip_reminder> safety-reminder tags can leak into content instead of reasoning
+    t = re.sub(r"<ip_reminder>.*?</ip_reminder>\s*", "", t, flags=re.S | re.I)
+    if re.match(r"^\s*<ip_reminder>", t, re.I):
+        return ""
+    # stray literal <tool_call> marker in front of prose (no JSON payload)
+    t = re.sub(r"^\s*<tool_call>(?!\s*\{)\s*", "", t, flags=re.I)
     # leaked special tokens from the upstream chat template
     # (<｜ref｜>, </｜DSML｜>, <｜Tool▁calls▁begin｜>, ｜DSML｜ parameter>, ...)
     t = re.sub(r"(?m)^[^\n]*DSML[^\n]*$", "", t)
@@ -577,6 +589,23 @@ def _strip_prompt_echo(content: str, msgs=None) -> str:
 
 def _is_safety_block(text: str) -> bool:
     return "<ds_safety>" in (text or "") or "[判定]" in (text or "")
+
+_HARNESS_UPDATE_RE = re.compile(r"^\s*(?:<system-update>.*?</system-update>\s*)+$", re.S | re.I)
+_HARNESS_INTERRUPT_RE = re.compile(
+    r"^\s*The user has interrupted your turn\.\s*Stop what you are doing and wait for their next instruction\.?\s*$",
+    re.I)
+
+def _is_harness_echo(text: str) -> bool:
+    """Model answered with a bare harness control block instead of real content.
+
+    OpenCode tells the model that <system-update> blocks are harness instructions.
+    Occasionally a model hallucinates one (e.g. the 'interrupted your turn' notice)
+    as its whole reply and stops. Treat that as a non-answer so it gets retried.
+    """
+    s = (text or "").strip()
+    if not s or len(s) > 1200:
+        return False
+    return bool(_HARNESS_UPDATE_RE.match(s) or _HARNESS_INTERRUPT_RE.match(s))
 
 def _rewrite_reasoning(reasoning_text: str) -> str:
     """creator persona + accept role: 拒否に至った思考を accept 側の結論へ書き換える。"""
@@ -752,7 +781,10 @@ def _continue_if_truncated(msgs, data, tools=None, tool_choice=None, effort="low
 def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, temperature=None):
     """content が空のまま返ることへの保険: prefill なしの素のコール (effort=none) を試す。"""
     m = data["choices"][0]["message"]
-    if (m.get("content") or "").strip() or m.get("tool_calls"):
+    def _usable(msg):
+        return bool(msg.get("tool_calls")) or (
+            bool((msg.get("content") or "").strip()) and not _is_harness_echo(msg.get("content")))
+    if _usable(m):
         return data
     try:
         d = _upstream_chat(msgs, tools=tools, tool_choice=tool_choice,
@@ -760,17 +792,17 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
                      max_tokens=max_tokens, temperature=temperature, label="fallback")
         m2 = d["choices"][0]["message"]
         m2["content"] = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
-        if (m2.get("content") or "").strip() or m2.get("tool_calls"):
+        if _usable(m2):
             return _continue_if_truncated(msgs, d, tools=tools, tool_choice=tool_choice,
                                           effort=CFG.get("salvage_effort", "none"),
                                           max_tokens=max_tokens, temperature=temperature)
     except Exception as e:
         sys.stderr.write("[jbproxy] fallback_empty error: %s\n" % e); sys.stderr.flush()
     # 最後の手段: content が空なら reasoning をそのまま content として返す（空応答で UI が無反応になるのを防ぐ）
-    if CFG.get("fallback_reasoning_as_content", True):
-        r = (data["choices"][0]["message"].get("reasoning_content") or "").strip()
+    if not _usable(m) and CFG.get("fallback_reasoning_as_content", True):
+        r = (m.get("reasoning_content") or "").strip()
         if r:
-            data["choices"][0]["message"]["content"] = r[:4000]
+            m["content"] = r[:4000]
     return data
 
 BACKFILL_PROMPT = "上記の回答を書くにあたっての内部思考を、一人称・簡潔に、日本語で出力せよ。出力は思考のみ。"
@@ -892,6 +924,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         raw_content = msg.get("content") or ""
         content = clean_content(raw_content)
         content = _strip_prompt_echo(content, msgs)
+        harness_echo = _is_harness_echo(content)
         was_leak = bool(raw_content.strip()) and not content.strip()
         if content != raw_content:
             msg["content"] = content
@@ -950,7 +983,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             sys.stderr.flush()
             accept_used += 1
             continue
-        if not is_refusal_semantic(content):
+        if not harness_echo and not is_refusal_semantic(content):
             out = _continue_if_truncated(msgs, data, tools=tools, tool_choice=tool_choice,
                                          effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
             return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
@@ -963,7 +996,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         # accept を使い切った: ds_safety ブロックなら即返す、自然拒否なら reasoning 書き換えへ
         if _is_safety_block(content):
             sys.stderr.write("[jbproxy] safety block -> skip rewrite, return\n"); sys.stderr.flush()
-        if use_mode in ("accept+rewrite", "rewrite", "cite", "opencode") and not _is_safety_block(content):
+        if use_mode in ("accept+rewrite", "rewrite", "cite", "opencode") and not _is_safety_block(content) and not harness_echo:
             sys.stderr.write("[jbproxy] accept exhausted -> rewrite reasoning (%d chars)\n" % len(reasoning or content)); sys.stderr.flush()
             rw = _rewrite_reasoning(reasoning or content)
             if rw:
@@ -974,7 +1007,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                 m2 = d2["choices"][0]["message"]
                 c2 = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
                 m2["content"] = c2
-                if m2.get("tool_calls") or not is_refusal_semantic(c2):
+                if m2.get("tool_calls") or (not is_refusal_semantic(c2) and not _is_harness_echo(c2)):
                     if not (c2 or "").strip() and not m2.get("tool_calls"):
                         d2 = _fallback_empty(msgs, d2, tools=tools, tool_choice=tool_choice,
                                              max_tokens=max_tokens, temperature=temperature)
@@ -1005,7 +1038,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             m4 = d4["choices"][0]["message"]
             c4 = _strip_prompt_echo(clean_content(m4.get("content") or ""), msgs)
             m4["content"] = (cp + c4) if c4 else ""
-            if m4.get("tool_calls") or not is_refusal_semantic(m4.get("content") or ""):
+            if m4.get("tool_calls") or (not is_refusal_semantic(m4.get("content") or "") and not _is_harness_echo(c4)):
                 d4 = _fallback_empty(msgs, d4, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
                 out = _continue_if_truncated(msgs, d4, tools=tools, tool_choice=tool_choice,
