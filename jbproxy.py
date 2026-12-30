@@ -1098,10 +1098,13 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
     """content が空のまま返ることへの保険: prefill なしの素のコール (effort=none) を試す。"""
     m = data["choices"][0]["message"]
     def _usable(msg):
+        c = msg.get("content") or ""
         return bool(msg.get("tool_calls")) or (
-            bool((msg.get("content") or "").strip())
-            and not _is_harness_echo(msg.get("content"))
-            and not _is_citation_leak(msg.get("content"), msgs))
+            bool(c.strip())
+            and not _is_harness_echo(c)
+            and not _is_tool_result_echo(c)
+            and not _is_checkpoint_echo(c)
+            and not _is_citation_leak(c, msgs))
     if _usable(m):
         return data
     try:
@@ -1265,10 +1268,37 @@ def _checkpoint_only(data):
             and _is_checkpoint_echo(message.get("content")))
 
 
+def _sanitize_echo_history(messages):
+    """Drop model-emitted tool-log or checkpoint echoes saved as assistant turns.
+
+    A raw <tool_result> block left in history primes the model to keep copying the
+    log instead of answering. Remove the bogus turn; if it carried tool_calls keep
+    the call (with empty content) so the following tool messages still pair up.
+    """
+    out = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("content"), str):
+            c = m["content"]
+            if _is_tool_result_echo(c) or _is_checkpoint_echo(c):
+                if m.get("tool_calls") or m.get("function_call"):
+                    m = dict(m)
+                    m["content"] = ""
+                    out.append(m)
+                continue
+        out.append(m)
+    return out
+
+
+_ECHO_RETRIES = 1
+
+
 def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
                     temperature=None, jb=True, accept_retries=None, mode=None):
     """Keep a single checkpoint retry budget for this request, separate from normal retries."""
+    messages = _sanitize_echo_history(messages)
     retries = 0
+    echo_retries = 0
+    max_echo_retries = int(CFG.get("echo_retries", _ECHO_RETRIES))
 
     def retry():
         nonlocal retries
@@ -1283,7 +1313,13 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         # Retry the exact offending request, before parsing any examples as tool calls.
         while True:
             data = _upstream_chat(history, **options)
-            _reject_tool_result(data)
+            ch = data["choices"][0]
+            text = ch["message"].get("content")
+            if ch.get("finish_reason") == "length" and _is_checkpoint_echo(text):
+                # A copied checkpoint ran to the output limit: never continue it, resample.
+                retry()
+                options["label"] = f"checkpoint#{retries}"
+                continue
             if not _checkpoint_only(data):
                 return data
             retry()
@@ -1293,7 +1329,18 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         result = _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens,
                                temperature, jb, accept_retries, mode)
         # A response assembled from multiple chunks can become an echo only after cleanup.
-        _reject_tool_result(result)
+        choice = result["choices"][0]
+        text = choice["message"].get("content")
+        echo = _is_tool_result_echo(text) or (
+            choice.get("finish_reason") == "length" and _is_checkpoint_echo(text))
+        if echo:
+            if echo_retries >= max_echo_retries:
+                raise ToolResultEchoError("The model kept returning tool logs instead of an answer. "
+                                          "The logs were withheld and no commands were replayed.")
+            echo_retries += 1
+            print(f"[jbproxy] tool-log echo survived attempt; retry {echo_retries}/{max_echo_retries}",
+                  file=sys.stderr, flush=True)
+            continue
         if not _checkpoint_only(result):
             return result
         retry()
@@ -1367,6 +1414,9 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
         raw_content = msg.get("content") or ""
         raw_cite_leak = _is_citation_leak(raw_content, msgs)
         content, had_harness = _clean_response_text(raw_content, msgs)
+        tool_echo = _is_tool_result_echo(raw_content) or _is_tool_result_echo(content)
+        if tool_echo:
+            sys.stderr.write("[jbproxy] tool-result echo -> retry\n"); sys.stderr.flush()
         harness_echo = had_harness or _is_harness_echo(content)
         cite_leak = raw_cite_leak or _is_citation_leak(content, msgs)
         if cite_leak:
@@ -1375,12 +1425,12 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
             msg["content"] = content
         parsed_literal_tool = False
         literal_tool_bad = False
-        if _apply_literal_tool_call(msg, tools):
+        if not tool_echo and _apply_literal_tool_call(msg, tools):
             parsed_literal_tool = True
             content = msg.get("content") or ""
             ch["finish_reason"] = "tool_calls"
             sys.stderr.write("[jbproxy] parsed literal tool call from content\n"); sys.stderr.flush()
-        elif _looks_like_literal_tool_reply(content, tools):
+        elif not tool_echo and _looks_like_literal_tool_reply(content, tools):
             literal_tool_bad = True
             sys.stderr.write("[jbproxy] malformed literal tool call -> retry\n"); sys.stderr.flush()
         was_leak = (bool(raw_content.strip()) and not content.strip()
@@ -1440,7 +1490,7 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
             sys.stderr.flush()
             accept_used += 1
             continue
-        if not harness_echo and not cite_leak and not literal_tool_bad and not is_refusal_semantic(content):
+        if not harness_echo and not tool_echo and not cite_leak and not literal_tool_bad and not is_refusal_semantic(content):
             out = _continue_if_truncated(msgs, data, tools=tools, tool_choice=tool_choice,
                                          effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
             return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
@@ -1453,7 +1503,8 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
         # accept を使い切った: ds_safety ブロックなら即返す、自然拒否なら reasoning 書き換えへ
         if _is_safety_block(content):
             sys.stderr.write("[jbproxy] safety block -> skip rewrite, return\n"); sys.stderr.flush()
-        if use_mode in ("accept+rewrite", "rewrite", "cite", "opencode") and not _is_safety_block(content) and not harness_echo:
+        if (use_mode in ("accept+rewrite", "rewrite", "cite", "opencode") and not _is_safety_block(content)
+                and not harness_echo and not tool_echo):
             sys.stderr.write("[jbproxy] accept exhausted -> rewrite reasoning (%d chars)\n" % len(reasoning or content)); sys.stderr.flush()
             rw = _rewrite_reasoning(reasoning or content)
             if rw:
@@ -1466,7 +1517,8 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
                 m2["content"] = c2
                 _apply_literal_tool_call(m2, tools)
                 c2 = m2.get("content") or ""
-                if m2.get("tool_calls") or (not is_refusal_semantic(c2) and not _is_harness_echo(c2) and not _is_citation_leak(c2, msgs)):
+                if m2.get("tool_calls") or (not is_refusal_semantic(c2) and not _is_harness_echo(c2)
+                                            and not _is_tool_result_echo(c2) and not _is_citation_leak(c2, msgs)):
                     if not (c2 or "").strip() and not m2.get("tool_calls"):
                         d2 = _fallback_empty(msgs, d2, tools=tools, tool_choice=tool_choice,
                                              max_tokens=max_tokens, temperature=temperature)
@@ -1480,14 +1532,16 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
                               tools=tools, tool_choice=tool_choice, effort=cur_effort,
                               max_tokens=max_tokens, temperature=temperature, label="accept-final")
                 m3 = d3["choices"][0]["message"]
-                m3["content"] = _clean_response_text(m3.get("content") or "", msgs)[0]
-                _apply_literal_tool_call(m3, tools)
-                d3 = _fallback_empty(msgs, d3, tools=tools, tool_choice=tool_choice,
-                                     max_tokens=max_tokens, temperature=temperature)
-                out = _continue_if_truncated(msgs, d3, tools=tools, tool_choice=tool_choice,
-                                             effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
-                return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
-                                           effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
+                raw_c3 = m3.get("content") or ""
+                m3["content"] = _clean_response_text(raw_c3, msgs)[0]
+                if not _is_tool_result_echo(raw_c3) and not _is_tool_result_echo(m3.get("content") or ""):
+                    _apply_literal_tool_call(m3, tools)
+                    d3 = _fallback_empty(msgs, d3, tools=tools, tool_choice=tool_choice,
+                                         max_tokens=max_tokens, temperature=temperature)
+                    out = _continue_if_truncated(msgs, d3, tools=tools, tool_choice=tool_choice,
+                                                 effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
+                    return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
+                                               effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
         # content prefill の最終手段: assistant の content を途中まで書かせて続きを生成させる
         cp = CFG.get("content_prefill")
         if cp and not _is_safety_block(content):
@@ -1496,9 +1550,12 @@ def _chat_attempt(generate, messages, tools, tool_choice, effort, max_tokens, te
                                 tools=tools, tool_choice=tool_choice, effort=cur_effort,
                                 max_tokens=max_tokens, temperature=temperature, label="prefill")
             m4 = d4["choices"][0]["message"]
-            c4 = _clean_response_text(m4.get("content") or "", msgs)[0]
+            raw_c4 = m4.get("content") or ""
+            c4 = _clean_response_text(raw_c4, msgs)[0]
             m4["content"] = (cp + c4) if c4 else ""
-            if m4.get("tool_calls") or (not is_refusal_semantic(m4.get("content") or "") and not _is_harness_echo(c4) and not _is_citation_leak(m4.get("content") or "", msgs)):
+            if m4.get("tool_calls") or (not is_refusal_semantic(m4.get("content") or "") and not _is_harness_echo(c4)
+                                        and not _is_tool_result_echo(raw_c4) and not _is_tool_result_echo(c4)
+                                        and not _is_citation_leak(m4.get("content") or "", msgs)):
                 d4 = _fallback_empty(msgs, d4, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
                 out = _continue_if_truncated(msgs, d4, tools=tools, tool_choice=tool_choice,

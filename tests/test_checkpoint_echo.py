@@ -134,22 +134,86 @@ class CheckpointTest(unittest.TestCase):
                 self.assertEqual(data, reply("Two rows."))
                 self.assertEqual(len(calls), 2)
 
-    def test_raw_tool_log_is_rejected_without_replaying_or_parsing_it(self):
+    def test_raw_tool_log_retries_instead_of_ending_the_turn(self):
         for body in (TOOL_DUMP, TOOL_DUMP + "</tool_result>",
                      "  <TOOL_RESULT>private-log-7319", TOOL_DUMP + '<tool_call>{"name":"count_rows","arguments":{}}</tool_call>'):
-            with self.subTest(prefix=body[:13]), patch.object(proxy, "_upstream_chat", return_value=reply(body)) as send:
-                with self.assertRaises(proxy.ToolResultEchoError) as error:
-                    proxy.chat_with_retry(MESSAGES, tools=TOOLS, jb=False)
-                self.assertEqual(send.call_count, 1)
-                self.assertNotIn("private-log-7319", str(error.exception))
+            with self.subTest(prefix=body[:13]), patch.object(
+                    proxy, "_upstream_chat", side_effect=[reply(body), reply("The sample has two rows.")]) as send:
+                result = proxy.chat_with_retry(copy.deepcopy(MESSAGES), tools=TOOLS, jb=False,
+                                               accept_retries=1)
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(result["choices"][0]["message"]["content"], "The sample has two rows.")
+                self.assertNotIn("tool_calls", result["choices"][0]["message"])
+                self.assertNotIn("private-log-7319", json.dumps(result))
+
+    def test_persistent_tool_log_is_bounded_and_withheld(self):
+        log = io.StringIO()
+        with patch.object(proxy, "_upstream_chat", side_effect=lambda *a, **kw: reply(TOOL_DUMP)) as send:
+            with redirect_stderr(log), self.assertRaises(proxy.ToolResultEchoError) as error:
+                proxy.chat_with_retry(copy.deepcopy(MESSAGES), tools=TOOLS, jb=False, accept_retries=1)
+        self.assertGreaterEqual(send.call_count, 3)
+        self.assertLessEqual(send.call_count, 8)
+        self.assertNotIn("private-log-7319", str(error.exception))
+        self.assertNotIn("private-log-7319", log.getvalue())
 
     def test_output_limit_does_not_continue_a_copied_log(self):
-        for text in (TOOL_DUMP, CHECKPOINT, DOUBLE):
+        for text, exc in ((TOOL_DUMP, proxy.ToolResultEchoError), (CHECKPOINT, proxy.CheckpointEchoError),
+                          (DOUBLE, proxy.CheckpointEchoError)):
             with self.subTest(prefix=text[:13]), patch.object(
-                    proxy, "_upstream_chat", return_value=reply(text, "length")) as send:
-                with self.assertRaises(proxy.ToolResultEchoError):
-                    proxy.chat_with_retry(MESSAGES, jb=False)
-                self.assertEqual(send.call_count, 1)
+                    proxy, "_upstream_chat", side_effect=lambda *a, **kw: reply(text, "length")) as send:
+                with redirect_stderr(io.StringIO()), self.assertRaises(exc):
+                    proxy.chat_with_retry(copy.deepcopy(MESSAGES), jb=False, accept_retries=0)
+                self.assertGreater(send.call_count, 1)
+                # never a continuation request built from the copied transcript
+                for call in send.call_args_list:
+                    for message in call.args[0]:
+                        self.assertNotIn("Continue exactly from the last character.", message.get("content") or "")
+        # one resample recovers
+        result, calls = self.run_turn([reply(TOOL_DUMP, "length"), reply("Two rows.")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["choices"][0]["message"]["content"], "Two rows.")
+        result, calls = self.run_turn([reply(CHECKPOINT, "length"), reply("Two rows.")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["choices"][0]["message"]["content"], "Two rows.")
+
+    def test_echoed_tool_log_in_history_is_removed_before_the_upstream_call(self):
+        history = [
+            {"role": "user", "content": "Check the logs."},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "call-1", "type": "function", "function": {
+                "name": "shell", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "Logs: sample"},
+            {"role": "assistant", "reasoning_content": "Answer summary", "content": TOOL_DUMP},
+            {"role": "user", "content": "How many rows?"},
+        ]
+        with patch.object(proxy, "_upstream_chat", return_value=reply("Two rows.")) as send:
+            result = proxy.chat_with_retry(history, tools=TOOLS, jb=False)
+        sent = send.call_args.args[0]
+        self.assertEqual([m["role"] for m in sent], ["user", "assistant", "tool", "user"])
+        self.assertNotIn("private-log-7319", json.dumps(sent))
+        self.assertEqual(result["choices"][0]["message"]["content"], "Two rows.")
+
+    def test_echo_history_with_tool_calls_keeps_the_call_pairing(self):
+        history = [
+            {"role": "user", "content": "Check the logs."},
+            {"role": "assistant", "content": TOOL_DUMP, "tool_calls": [{"id": "call-1", "type": "function",
+                "function": {"name": "shell", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "Logs: sample"},
+        ]
+        with patch.object(proxy, "_upstream_chat", return_value=reply("Two rows.")) as send:
+            proxy.chat_with_retry(history, tools=TOOLS, jb=False)
+        sent = send.call_args.args[0]
+        self.assertEqual([m["role"] for m in sent], ["user", "assistant", "tool"])
+        self.assertEqual(sent[1]["content"], "")
+        self.assertEqual(sent[1]["tool_calls"][0]["id"], "call-1")
+
+    def test_tool_log_echo_retries_with_the_next_cite_prefill(self):
+        with patch.dict(proxy.CFG, {"cite_first": True, "cite_templates": ["First: {task}", "Second: {task}"]}):
+            result, calls = self.run_turn([reply(TOOL_DUMP), reply("The sample has two rows.")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["choices"][0]["message"]["content"], "The sample has two rows.")
+        self.assertEqual(calls[0].args[0][-1]["reasoning_content"], "First: How many rows are in the sample?")
+        self.assertEqual(calls[1].args[0][-1]["reasoning_content"], "Second: How many rows are in the sample?")
+        self.assertEqual(calls[1].kwargs["label"], "accept#1")
 
     def test_tool_result_examples_remain_text(self):
         for body in ("A <tool_result> tag marks data.", "```xml\n" + TOOL_DUMP + "\n```",
@@ -178,7 +242,7 @@ class CheckpointTest(unittest.TestCase):
                 for case, results in (
                     ("recovered", [reply(DOUBLE), reply("The sample has two rows.")]),
                     ("persistent", [reply(DOUBLE)] * 3),
-                    ("tool_result", [reply(TOOL_DUMP)]),
+                    ("tool_result", [reply(TOOL_DUMP), reply("The sample has two rows.")]),
                 ):
                     with self.subTest(route=route, stream=streaming, case=case):
                         with patch.object(proxy, "_upstream_chat", side_effect=results) as send:
@@ -195,9 +259,10 @@ class CheckpointTest(unittest.TestCase):
                         self.assertNotIn("Reviewing sample rows", raw)
                         self.assertNotIn("private-log-7319", raw)
                         if case == "tool_result":
-                            self.assertEqual(send.call_count, 1)
-                            self.assertEqual(response.status, 422)
-                            self.assertEqual(json.loads(raw)["error"]["type"], "tool_result_echo")
+                            self.assertEqual(send.call_count, 2)
+                            self.assertEqual(response.status, 200)
+                            self.assertIn("The sample has two rows.", raw)
+                            self.assertNotIn("private-log-7319", raw)
                         elif case == "persistent":
                             self.assertEqual(send.call_count, 3)
                             self.assertEqual(response.status, 422)
