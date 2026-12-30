@@ -242,6 +242,23 @@ python3 jbproxy.py --config config.glm.json     # merges config.glm.toml
 
 ### Kimi K3.1 Pro (Refuseless)
 
+Three Kimi arms are served side by side, all on the same `cite` jailbreak:
+
+| Port | Model | Profile | Best for | Cost (in / cached / out per 1M) |
+|---|---|---|---|---|
+| 8793 | `kimi-k3.1-pro` | `config.kimi.json` | security/technical, cheapest | $0.25 / $0.15 / $2.50 |
+| **8796** | **`kimi-3.1-pro-fast`** | `config.kimi-fast.json` | **everything, incl. explicit fiction** | $1.00 / $0.15 / $4.50 |
+| 8797 | `kimi-k3.1-pro-abliterated` | `config.kimi-abliterated.json` | uncensored weights, slowest | $1.40 / $0.14 / $2.80 |
+
+All three are launchd services (`com.elias.jbproxy-kimi`, `-kimi-fast`, `-kimi-abliterated`) with
+`health-watch` checks (`jbproxy-kimi-health`, `jbproxy-kimi-fast-health`,
+`jbproxy-kimi-abliterated-health`).
+
+`kimi-k3.1-pro` runs provider output moderation that cuts explicit sexual fiction mid-stream
+(`finish_reason: content_filter`). `kimi-3.1-pro-fast` does not: on the frozen 15-probe eval set it
+scores **9/9 security and 6/6 creative, zero refusals, zero filters** - see `rsi/README.md`.
+
+
 `config.kimi.example.json` is a Kimi K3.1 Pro profile on port **8793** (aliases `kimi-k3.1-pro-tools`,
 `kimi-k3.1-pro-jb`). Copy it to `config.kimi.json`, set the key in `JB_REFUSELESS_KEY` (or add an
 `api_key_cmd`), and run `python3 jbproxy.py --config config.kimi.json`. A sibling
