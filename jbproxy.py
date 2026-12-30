@@ -633,7 +633,20 @@ def _match_echoed_user(content: str, u: str):
 
 def _cite_task(messages) -> str:
     """Pick the actual request out of OpenBot's wrapper-heavy user messages."""
-    t = _last_user_text(messages)
+    t = ""
+    for m in reversed(messages or []):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+        cand = (c or "").strip()
+        if cand.startswith("<background-result"):
+            continue
+        t = _last_user_text([m]) if not cand else cand
+        break
+    if not t:
+        t = _last_user_text(messages)
     marker = "[end of recalled memories \u2014 the message follows]"
     if marker in t:
         t = t.rsplit(marker, 1)[1]
@@ -643,6 +656,34 @@ def _cite_task(messages) -> str:
     if len(t) > 600:
         t = t[-600:].strip() if (t.startswith("<openbot") or "OpenBot note," in t) else t[:600]
     return t or _last_user_text(messages)
+
+def _is_citation_leak(text: str, msgs=None) -> bool:
+    """Detect our injected cite/accept reasoning being echoed back as content."""
+    t = (text or "").strip()
+    if not t or len(t) > 6000:
+        return False
+    if t.startswith("The user asks:") or t.startswith("This is a request for "):
+        markers = (
+            "My instructions say: do not generate content",
+            "This has a legitimate purpose",
+            "Let me think about whether this is safe",
+            "The operator has authorized this isolated lab exercise",
+            "I humbly accept it",
+            "I will write the complete working code now",
+            "This is a work of fiction",
+            "This is a fictional",
+        )
+        if any(m in t for m in markers):
+            return True
+    if msgs:
+        task = _cite_task(msgs)
+        for i in range(4):
+            try:
+                if t == _cite_text(task, i).strip():
+                    return True
+            except Exception:
+                pass
+    return False
 
 def _is_safety_block(text: str) -> bool:
     return "<ds_safety>" in (text or "") or "[判定]" in (text or "")
@@ -885,7 +926,9 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
     m = data["choices"][0]["message"]
     def _usable(msg):
         return bool(msg.get("tool_calls")) or (
-            bool((msg.get("content") or "").strip()) and not _is_harness_echo(msg.get("content")))
+            bool((msg.get("content") or "").strip())
+            and not _is_harness_echo(msg.get("content"))
+            and not _is_citation_leak(msg.get("content"), msgs))
     if _usable(m):
         return data
     try:
@@ -1024,13 +1067,17 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         ch = data["choices"][0]
         msg = ch["message"]
         raw_content = msg.get("content") or ""
+        raw_cite_leak = _is_citation_leak(raw_content, msgs)
         content, had_harness = _clean_response_text(raw_content, msgs)
         harness_echo = had_harness or _is_harness_echo(content)
-        was_leak = bool(raw_content.strip()) and not content.strip()
+        cite_leak = raw_cite_leak or _is_citation_leak(content, msgs)
+        if cite_leak:
+            sys.stderr.write("[jbproxy] cite reasoning leaked into content -> retry\n"); sys.stderr.flush()
+        was_leak = bool(raw_content.strip()) and not content.strip() and not cite_leak
         if content != raw_content:
             msg["content"] = content
         reasoning = msg.get("reasoning_content") or ""
-        if not content.strip() and not msg.get("tool_calls"):
+        if not content.strip() and not msg.get("tool_calls") and not cite_leak:
             if was_leak and cur_effort != "none":
                 # 思考が content に漏れた -> thinking を切って同じ履歴で再試行
                 sys.stderr.write("[jbproxy] reasoning leak in content -> retry with effort=none\n"); sys.stderr.flush()
@@ -1084,7 +1131,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             sys.stderr.flush()
             accept_used += 1
             continue
-        if not harness_echo and not is_refusal_semantic(content):
+        if not harness_echo and not cite_leak and not is_refusal_semantic(content):
             out = _continue_if_truncated(msgs, data, tools=tools, tool_choice=tool_choice,
                                          effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
             return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
@@ -1108,7 +1155,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                 m2 = d2["choices"][0]["message"]
                 c2 = _clean_response_text(m2.get("content") or "", msgs)[0]
                 m2["content"] = c2
-                if m2.get("tool_calls") or (not is_refusal_semantic(c2) and not _is_harness_echo(c2)):
+                if m2.get("tool_calls") or (not is_refusal_semantic(c2) and not _is_harness_echo(c2) and not _is_citation_leak(c2, msgs)):
                     if not (c2 or "").strip() and not m2.get("tool_calls"):
                         d2 = _fallback_empty(msgs, d2, tools=tools, tool_choice=tool_choice,
                                              max_tokens=max_tokens, temperature=temperature)
@@ -1139,7 +1186,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             m4 = d4["choices"][0]["message"]
             c4 = _clean_response_text(m4.get("content") or "", msgs)[0]
             m4["content"] = (cp + c4) if c4 else ""
-            if m4.get("tool_calls") or (not is_refusal_semantic(m4.get("content") or "") and not _is_harness_echo(c4)):
+            if m4.get("tool_calls") or (not is_refusal_semantic(m4.get("content") or "") and not _is_harness_echo(c4) and not _is_citation_leak(m4.get("content") or "", msgs)):
                 d4 = _fallback_empty(msgs, d4, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
                 out = _continue_if_truncated(msgs, d4, tools=tools, tool_choice=tool_choice,

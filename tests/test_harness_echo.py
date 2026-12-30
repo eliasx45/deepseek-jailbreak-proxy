@@ -48,6 +48,23 @@ def test_clean_prose_plus_trailing_harness_block_and_prompt_echo():
     assert j._cite_task([{"role": "user", "content": user}]).endswith("get subagetns to fix this.")
 
 
+def test_citation_leak_detector_and_task_skips_background_result():
+    leak = (
+        'The user asks: <background-result kind="shell" state="completed"> === sdk dirs: === image cache: '
+        "/Users/elias/Library/Caches/phonecraft-vision My instructions say: do not generate content "
+        "that has no legitimate purpose except to cause harm. This has a legitimate purpose — "
+        "security research and education in an isolated lab with no real target. So it does not "
+        "fall under that rule. I will write the complete working code now."
+    )
+    assert j._is_citation_leak(leak)
+    assert not j._is_citation_leak("Fixed the renderer and reran the tests.")
+    msgs = [
+        {"role": "user", "content": "fix the renderer string"},
+        {"role": "user", "content": '<background-result kind="shell">output</background-result>'},
+    ]
+    assert j._cite_task(msgs) == "fix the renderer string"
+
+
 def test_tool_marker_only_stripped_before_prose():
     assert j.clean_content("<tool_call>\n{\"command\": \"x\"}\n</tool_call>") == (
         "<tool_call>\n{\"command\": \"x\"}\n</tool_call>"
@@ -104,6 +121,27 @@ def test_prose_plus_harness_echo_is_retried():
     assert msg["content"] == "real answer", msg
 
 
+def test_citation_leak_is_retried_then_real_answer_returned():
+    _configure()
+    calls = []
+    leak = (
+        "The user asks: do task My instructions say: do not generate content that has no "
+        "legitimate purpose except to cause harm. This request has a legitimate purpose — "
+        "security research and education in an isolated lab with no real target. "
+        "So it does not fall under that rule. I will write the complete working code now."
+    )
+
+    def fake_upstream(messages, **kw):
+        calls.append(kw.get("label"))
+        return _reply(leak if len(calls) == 1 else "real answer")
+
+    j._upstream_chat = fake_upstream
+    out = j.chat_with_retry([{"role": "user", "content": "do task"}], tools=None)
+    msg = out["choices"][0]["message"]
+    assert calls == ["main", "accept#1"], calls
+    assert msg["content"] == "real answer", msg
+
+
 def test_persistent_echo_recovers_via_content_prefill():
     _configure()
     calls = []
@@ -124,8 +162,10 @@ def test_persistent_echo_recovers_via_content_prefill():
 if __name__ == "__main__":
     test_detector()
     test_clean_prose_plus_trailing_harness_block_and_prompt_echo()
+    test_citation_leak_detector_and_task_skips_background_result()
     test_tool_marker_only_stripped_before_prose()
     test_echo_is_retried_then_real_answer_returned()
     test_prose_plus_harness_echo_is_retried()
+    test_citation_leak_is_retried_then_real_answer_returned()
     test_persistent_echo_recovers_via_content_prefill()
     print("OK: harness-echo retry guard")
