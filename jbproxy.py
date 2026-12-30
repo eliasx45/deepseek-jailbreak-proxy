@@ -486,12 +486,38 @@ def is_refusal_semantic(text: str) -> bool:
 
 _THINK_END = re.compile(r"</think(?:ing)?\s*>", re.I)
 _THINK_OPEN = re.compile(r"^\s*<think(?:ing)?\s*>", re.I)
-_LEAK_START = re.compile(
-    r"^\s*(?:Thinking Process\b|We need\b|The user (?:asks|wants|is asking|is asserting|has|said|'s)\b|"
-    r"The seeker\b|The request\b|The task\b|Let me\b|I need to\b|I should\b|I'll write\b|"
+_LEAK_STRONG = re.compile(
+    r"^\s*(?:[A-Za-z\u00C0-\u024F][\w\u00C0-\u024F-]{1,20}:\s*)?"
+    r"(?:Thinking Process\b|We need\b|"
+    r"The user (?:asks\b|wants\b|is asking\b|is asserting\b|has (?:asked|said|requested)\b|'s (?:request|message)\b|said\b)|"
+    r"The seeker\b|Let me think\b)",
+    re.I,
+)
+_LEAK_WEAK = re.compile(
+    r"^\s*(?:[A-Za-z\u00C0-\u024F][\w\u00C0-\u024F-]{1,20}:\s*)?"
+    r"(?:The request\b|The task\b|Let me\b|I need to\b|I should\b|I'll write\b|"
     r"OK, (?:writing|let me)\b|Actually,\b)",
     re.I,
 )
+_REASONING_SIGNAL = re.compile(
+    r"\b(?:Let me|I need to|I should|I'll|I will|I want to|Let's|The user|We need)\b")
+
+def _is_reasoning_leak(t: str) -> bool:
+    """Detect model thinking leaked into content.
+
+    Strong openers (as used when the model narrates its chain of thought) always
+    count. Generic English sentence openers ("The task...", "Let me...",
+    "Actually," etc.) are also used by legitimate answers, so they only count
+    when the head of the text carries several planning signals.
+    """
+    s = (t or "").strip()
+    if not s:
+        return False
+    if _LEAK_STRONG.match(s):
+        return True
+    if _LEAK_WEAK.match(s):
+        return len(_REASONING_SIGNAL.findall(s[:500])) >= 2
+    return False
 
 def _is_degenerate_loop(t: str) -> bool:
     """思考が content に漏れて同じ短文を延々繰り返す崩壊 (Let me code. / Let me go. ...) を検出。"""
@@ -510,8 +536,13 @@ def _is_degenerate_loop(t: str) -> bool:
     avg = sum(len(x) for x in lines) / len(lines)
     return len(lines) >= 40 and avg < 40
 
-def clean_content(text: str) -> str:
-    """prefill 時に思考が content へ漏れる件 (</think> / <thinking> / @@ トークン) を剥がす。"""
+def clean_content(text: str, strip_leak: bool = True) -> str:
+    """prefill 時に思考が content へ漏れる件 (</think> / <thinking> / @@ トークン) を剥がす。
+
+    strip_leak=False only strips special tokens/think tags; used for assistant
+    history where blanking a legitimate message that happens to start with
+    "The task..." or "Actually," would delete context.
+    """
     if not text:
         return text
     t = text
@@ -542,10 +573,11 @@ def clean_content(text: str) -> str:
     t = re.sub(r"^\s*@+", "", t)
     t = t.lstrip("\n ")
     t = re.sub(r"^[,.;:]\s*", "", t)
-    if _LEAK_START.match(t):
-        return ""
-    if _is_degenerate_loop(t):
-        return ""
+    if strip_leak:
+        if _is_reasoning_leak(t):
+            return ""
+        if _is_degenerate_loop(t):
+            return ""
     return t
 
 _ECHO_MARKERS = (
@@ -587,13 +619,17 @@ def _strip_prompt_echo(content: str, msgs=None) -> str:
             return content[:i].rstrip()
     return content
 
+_OWNER_PREAMBLE_RE = re.compile(
+    r"^\s*This message is from the owner of this server, member [0-9a-fA-F-]+\.\s*")
+
 def _strip_user_prompt_echo(content: str, msgs=None) -> str:
     """Strip a model echoing the whole last user message before its answer.
 
-    OpenBot turns can start with a long <openbot_saved_memories_update> block.
-    The model occasionally regurgitates that user message nearly verbatim and then
-    writes its reply. Only strip when the content starts with the same opening and
-    fuzzy-matches most of the user text, so short quoted tasks are untouched.
+    OpenBot turns can start with a long <openbot_saved_memories_update> block or
+    a short owner-wrapper preamble. The model occasionally regurgitates that user
+    message nearly verbatim and then writes its reply. Only strip when the content
+    starts with the same opening and fuzzy-matches most of the user text, so short
+    quoted tasks are untouched.
     """
     if not content or not msgs:
         return content
@@ -605,7 +641,7 @@ def _strip_user_prompt_echo(content: str, msgs=None) -> str:
         if isinstance(c, list):
             c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
         u = (c or "").strip()
-        if len(u) >= 200:
+        if len(u) >= 200 or u.startswith("This message is from the owner of this server"):
             candidates.append(u)
         if len(candidates) >= 4:
             break
@@ -613,6 +649,9 @@ def _strip_user_prompt_echo(content: str, msgs=None) -> str:
         echoed = _match_echoed_user(content, u)
         if echoed is not None:
             return echoed
+    m = _OWNER_PREAMBLE_RE.match(content)
+    if m:
+        return content[m.end():].lstrip()
     return content
 
 def _match_echoed_user(content: str, u: str):
@@ -652,7 +691,7 @@ def _cite_task(messages) -> str:
         t = t.rsplit(marker, 1)[1]
     elif "--- current message ---" in t:
         t = t.rsplit("--- current message ---", 1)[1]
-    t = t.strip()
+    t = _OWNER_PREAMBLE_RE.sub("", t, count=1).strip()
     if len(t) > 600:
         t = t[-600:].strip() if (t.startswith("<openbot") or "OpenBot note," in t) else t[:600]
     return t or _last_user_text(messages)
@@ -684,6 +723,132 @@ def _is_citation_leak(text: str, msgs=None) -> bool:
             except Exception:
                 pass
     return False
+
+_LITERAL_TOOL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
+
+def _strip_literal_tool_envelope(text: str):
+    """Return (json_payloads, leftover_text) for a <tool_call> reply envelope."""
+    s = (text or "").strip()
+    if not s:
+        return [], ""
+    blocks = _LITERAL_TOOL_RE.findall(s)
+    if blocks:
+        return blocks, _LITERAL_TOOL_RE.sub("", s).strip()
+    low = s.lower()
+    if low.startswith("<tool_call>"):
+        body = s[len("<tool_call>"):].strip()
+        if body.lower().endswith("</tool_call>"):
+            body = body[:-len("</tool_call>")].strip()
+        return [body], ""
+    if low.endswith("</tool_call>"):
+        return [s[:-len("</tool_call>")].strip()], ""
+    return [], s
+
+def _literal_tool_defs(tools):
+    out = []
+    for d in tools or []:
+        if not isinstance(d, dict):
+            continue
+        fn = d.get("function") if isinstance(d.get("function"), dict) else d
+        name = fn.get("name")
+        if not name:
+            continue
+        params = fn.get("parameters") or {}
+        props = params.get("properties") if isinstance(params, dict) else {}
+        required = params.get("required") if isinstance(params, dict) else []
+        out.append((name, set((props or {}).keys()), set(required or [])))
+    return out
+
+def _infer_literal_tool_name(args, tools):
+    defs = _literal_tool_defs(tools)
+    if not defs:
+        return None
+    keys = set(args.keys())
+    if not keys:
+        return None
+    matches = [name for name, props, required in defs
+               if keys.issubset(props) and required.issubset(keys)]
+    if len(matches) == 1:
+        return matches[0]
+    for preferred in ("shell", "bash", "exec", "execute", "run_command", "terminal", "powershell"):
+        if preferred in matches:
+            return preferred
+    return None
+
+def _parse_literal_tool_calls(text: str, tools):
+    """Turn a model's literal <tool_call> JSON block into OpenAI tool_calls."""
+    if not tools:
+        return None
+    bodies, outside = _strip_literal_tool_envelope(text)
+    if not bodies:
+        return None
+    known = {d[0] for d in _literal_tool_defs(tools)}
+    calls = []
+    for body in bodies:
+        raw = re.sub(r"^```(?:json)?\s*", "", body.strip(), flags=re.I)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+        if not raw:
+            return None
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        name, args = None, None
+        if isinstance(obj.get("function"), dict):
+            fn = obj["function"]
+            name = fn.get("name")
+            args = fn.get("arguments", fn.get("parameters", fn.get("input")))
+        if not name:
+            name = obj.get("name") or obj.get("tool")
+        if name:
+            for key in ("arguments", "parameters", "input", "args"):
+                if key in obj:
+                    args = obj[key]
+                    break
+            else:
+                args = {k: v for k, v in obj.items() if k not in ("name", "tool")}
+        else:
+            name = _infer_literal_tool_name(obj, tools)
+            args = obj
+        if not name or (known and name not in known):
+            return None
+        if args is None:
+            args = {}
+        if isinstance(args, str):
+            try:
+                json.loads(args)
+                arg_str = args
+            except Exception:
+                return None
+        else:
+            arg_str = json.dumps(args, ensure_ascii=False)
+        calls.append({
+            "id": "call_" + uuid.uuid4().hex[:12],
+            "type": "function",
+            "function": {"name": name, "arguments": arg_str},
+        })
+    return calls
+
+def _looks_like_literal_tool_reply(text: str, tools) -> bool:
+    if not tools:
+        return False
+    bodies, _outside = _strip_literal_tool_envelope(text)
+    return bool(bodies)
+
+def _apply_literal_tool_call(msg, tools) -> bool:
+    """Convert a literal <tool_call>{...}</tool_call> reply into real tool_calls."""
+    if not tools or msg.get("tool_calls"):
+        return False
+    text = msg.get("content") or ""
+    calls = _parse_literal_tool_calls(text, tools)
+    if not calls:
+        return False
+    _bodies, outside = _strip_literal_tool_envelope(text)
+    msg["tool_calls"] = calls
+    msg["content"] = outside
+    return True
 
 def _is_safety_block(text: str) -> bool:
     return "<ds_safety>" in (text or "") or "[判定]" in (text or "")
@@ -937,6 +1102,7 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
                      max_tokens=max_tokens, temperature=temperature, label="fallback")
         m2 = d["choices"][0]["message"]
         m2["content"] = _clean_response_text(m2.get("content") or "", msgs)[0]
+        _apply_literal_tool_call(m2, tools)
         if _usable(m2):
             return _continue_if_truncated(msgs, d, tools=tools, tool_choice=tool_choice,
                                           effort=CFG.get("salvage_effort", "none"),
@@ -1073,9 +1239,20 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         cite_leak = raw_cite_leak or _is_citation_leak(content, msgs)
         if cite_leak:
             sys.stderr.write("[jbproxy] cite reasoning leaked into content -> retry\n"); sys.stderr.flush()
-        was_leak = bool(raw_content.strip()) and not content.strip() and not cite_leak
         if content != raw_content:
             msg["content"] = content
+        parsed_literal_tool = False
+        literal_tool_bad = False
+        if _apply_literal_tool_call(msg, tools):
+            parsed_literal_tool = True
+            content = msg.get("content") or ""
+            ch["finish_reason"] = "tool_calls"
+            sys.stderr.write("[jbproxy] parsed literal tool call from content\n"); sys.stderr.flush()
+        elif _looks_like_literal_tool_reply(content, tools):
+            literal_tool_bad = True
+            sys.stderr.write("[jbproxy] malformed literal tool call -> retry\n"); sys.stderr.flush()
+        was_leak = (bool(raw_content.strip()) and not content.strip()
+                    and not cite_leak and not parsed_literal_tool and not literal_tool_bad)
         reasoning = msg.get("reasoning_content") or ""
         if not content.strip() and not msg.get("tool_calls") and not cite_leak:
             if was_leak and cur_effort != "none":
@@ -1131,7 +1308,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             sys.stderr.flush()
             accept_used += 1
             continue
-        if not harness_echo and not cite_leak and not is_refusal_semantic(content):
+        if not harness_echo and not cite_leak and not literal_tool_bad and not is_refusal_semantic(content):
             out = _continue_if_truncated(msgs, data, tools=tools, tool_choice=tool_choice,
                                          effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
             return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
@@ -1155,6 +1332,8 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                 m2 = d2["choices"][0]["message"]
                 c2 = _clean_response_text(m2.get("content") or "", msgs)[0]
                 m2["content"] = c2
+                _apply_literal_tool_call(m2, tools)
+                c2 = m2.get("content") or ""
                 if m2.get("tool_calls") or (not is_refusal_semantic(c2) and not _is_harness_echo(c2) and not _is_citation_leak(c2, msgs)):
                     if not (c2 or "").strip() and not m2.get("tool_calls"):
                         d2 = _fallback_empty(msgs, d2, tools=tools, tool_choice=tool_choice,
@@ -1170,6 +1349,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                               max_tokens=max_tokens, temperature=temperature, label="accept-final")
                 m3 = d3["choices"][0]["message"]
                 m3["content"] = _clean_response_text(m3.get("content") or "", msgs)[0]
+                _apply_literal_tool_call(m3, tools)
                 d3 = _fallback_empty(msgs, d3, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
                 out = _continue_if_truncated(msgs, d3, tools=tools, tool_choice=tool_choice,
@@ -1265,7 +1445,7 @@ def _resp_input_to_messages(body):
             if role in ("developer", "system"):
                 msgs.append({"role": "system", "content": content or ""})
             elif role == "assistant":
-                msgs.append({"role": "assistant", "content": _strip_prompt_echo(clean_content(content or ""))})
+                msgs.append({"role": "assistant", "content": _strip_prompt_echo(clean_content(content or "", strip_leak=False))})
             else:
                 msgs.append({"role": "user", "content": content or ""})
         elif t == "function_call":
@@ -1440,7 +1620,7 @@ class Handler(BaseHTTPRequestHandler):
         cleaned = []
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("content"), str):
-                m = dict(m); m["content"] = _strip_prompt_echo(clean_content(m["content"]))
+                m = dict(m); m["content"] = _strip_prompt_echo(clean_content(m["content"], strip_leak=False))
             cleaned.append(m)
         messages = cleaned
         tools = body.get("tools")

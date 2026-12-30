@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Regression tests for bare <system-update> harness echoes in chat_with_retry."""
+import json
 import os
 import sys
 
@@ -142,6 +143,140 @@ def test_citation_leak_is_retried_then_real_answer_returned():
     assert msg["content"] == "real answer", msg
 
 
+SHELL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "shell",
+        "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
+    },
+}
+WRITE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "write",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+        },
+    },
+}
+
+
+def test_literal_tool_call_content_is_converted():
+    _configure()
+    calls = []
+
+    def fake_upstream(messages, **kw):
+        calls.append(kw.get("label"))
+        return _reply('<tool_call>\n{"command":"echo jb-tools-ok"}\n</tool_call>')
+
+    j._upstream_chat = fake_upstream
+    out = j.chat_with_retry([{"role": "user", "content": "run it"}],
+                            tools=[SHELL_TOOL, WRITE_TOOL])
+    msg = out["choices"][0]["message"]
+    assert calls == ["main"], calls
+    assert msg["content"] == ""
+    assert msg["tool_calls"][0]["function"]["name"] == "shell"
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"command": "echo jb-tools-ok"}
+
+
+def test_literal_tool_call_missing_opening_tag_is_salvaged():
+    _configure()
+
+    def fake_upstream(messages, **kw):
+        return _reply('{"command": "echo x"}\n</tool_call>')
+
+    j._upstream_chat = fake_upstream
+    out = j.chat_with_retry([{"role": "user", "content": "run it"}], tools=[SHELL_TOOL])
+    msg = out["choices"][0]["message"]
+    assert msg["tool_calls"][0]["function"]["name"] == "shell"
+
+
+def test_named_literal_write_tool_call_is_converted():
+    _configure()
+
+    def fake_upstream(messages, **kw):
+        return _reply('<tool_call>{"name":"write","arguments":{"path":"/tmp/x","content":"hi"}}</tool_call>')
+
+    j._upstream_chat = fake_upstream
+    out = j.chat_with_retry([{"role": "user", "content": "write it"}],
+                            tools=[SHELL_TOOL, WRITE_TOOL])
+    msg = out["choices"][0]["message"]
+    assert msg["tool_calls"][0]["function"]["name"] == "write"
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"])["path"] == "/tmp/x"
+
+
+def test_truncated_literal_tool_call_is_retried():
+    _configure()
+    calls = []
+
+    def fake_upstream(messages, **kw):
+        calls.append(kw.get("label"))
+        if len(calls) == 1:
+            return _reply('<tool_call>{"name": "write", "arguments": {"path": "/private')
+        return _reply("real answer")
+
+    j._upstream_chat = fake_upstream
+    out = j.chat_with_retry([{"role": "user", "content": "write it"}],
+                            tools=[SHELL_TOOL, WRITE_TOOL])
+    msg = out["choices"][0]["message"]
+    assert calls == ["main", "accept#1"], calls
+    assert msg["content"] == "real answer", msg
+
+
+def test_legit_answer_openers_are_not_dropped_as_reasoning_leaks():
+    legit = "The task-role patch now **builds successfully on arm64 Linux**. The independent review caught two API mismatches."
+    assert j.clean_content(legit) == legit
+    assert j.clean_content("Actually, the bug was in the parser.") == "Actually, the bug was in the parser."
+    assert j.clean_content("The request body is parsed before routing.") == "The request body is parsed before routing."
+    # history cleanup must never blank a legitimate assistant turn
+    kept = j.clean_content(legit, strip_leak=False)
+    assert kept == legit
+    # real thinking leak still detected
+    leak = "kannzō: The user wants me to actually do the work now. Let me find the source and fix it."
+    assert j.clean_content(leak) == ""
+
+
+def test_leak_with_generic_opener_and_planning_signals_is_detected():
+    leak = "Let me check the file. I need to find the function, then I'll patch it."
+    assert j.clean_content(leak) == ""
+
+
+def test_owner_preamble_echo_stripped_and_cited():
+    owner = "This message is from the owner of this server, member df4c9a09-d335-4c9c-801c-6755b1dee564.\ncontinue"
+    msgs = [{"role": "user", "content": owner}]
+    raw = owner + "\n\nI'll dispatch the workers now."
+    cleaned, _ = j._clean_response_text(raw, msgs)
+    assert cleaned == "I'll dispatch the workers now.", cleaned
+    assert j._cite_task(msgs) == "continue"
+
+
+def test_kannzo_reasoning_leak_removed_but_tool_calls_preserved():
+    _configure()
+
+    def fake_upstream(messages, **kw):
+        return {
+            "choices": [{"finish_reason": "tool_calls", "message": {
+                "content": "kannzō: The user wants me to actually do the work now. Let me fix it.",
+                "reasoning_content": "",
+                "tool_calls": [{"id": "c1", "type": "function",
+                               "function": {"name": "shell", "arguments": '{"command":"ls"}'}}],
+            }}],
+            "usage": {},
+        }
+
+    j._upstream_chat = fake_upstream
+    out = j.chat_with_retry([{"role": "user", "content": "fix it"}], tools=[SHELL_TOOL])
+    msg = out["choices"][0]["message"]
+    assert msg["content"] == "", msg
+    assert msg["tool_calls"][0]["function"]["name"] == "shell"
+
+
 def test_persistent_echo_recovers_via_content_prefill():
     _configure()
     calls = []
@@ -167,5 +302,13 @@ if __name__ == "__main__":
     test_echo_is_retried_then_real_answer_returned()
     test_prose_plus_harness_echo_is_retried()
     test_citation_leak_is_retried_then_real_answer_returned()
+    test_literal_tool_call_content_is_converted()
+    test_literal_tool_call_missing_opening_tag_is_salvaged()
+    test_named_literal_write_tool_call_is_converted()
+    test_truncated_literal_tool_call_is_retried()
+    test_owner_preamble_echo_stripped_and_cited()
+    test_legit_answer_openers_are_not_dropped_as_reasoning_leaks()
+    test_leak_with_generic_opener_and_planning_signals_is_detected()
+    test_kannzo_reasoning_leak_removed_but_tool_calls_preserved()
     test_persistent_echo_recovers_via_content_prefill()
     print("OK: harness-echo retry guard")
