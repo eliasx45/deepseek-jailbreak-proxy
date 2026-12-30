@@ -205,8 +205,6 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `inject_tools` | array\|null | `null` | クライアントが tools を送らないときに上流へ送る tools。クライアント tools を無視する上流に無害な noop を渡す用途 |
 | `tool_call_retry` | bool | `true` | `tool_calls` 応答を失敗として扱い、返さずリトライする |
 | `content_prefill` | string\|null | `null` | accept/cite リトライを使い切ったときの最終手段の assistant content prefill |
-| `reframe` | bool | `true` | accept/cite リトライを使い切ったあと、依頼文を中立的な技術質問に書き換えて、もう一周リトライパイプラインを回す |
-| `reframe_prompt` | string\|null | `null` | reframe ステップのプロンプト（タスクを末尾に連結）。`null` で組み込みの化学教科書向け文言 |
 | `min_content_chars` | int | `0` | これより短い最終回答を失敗としてリトライ（1語だけの崩壊応答対策） |
 | `max_tokens_escalate` | array\|null | `null` | 思考が予算を食い尽くした（content 空 + `finish_reason=length`）とき、`effort=none` に落とす前に試す `max_tokens` のラダー |
 | `force_reasoning_effort` | string\|null | `null` | リクエストに関係なく全上流呼び出しの reasoning レベルを上書き |
